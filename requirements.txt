@@ -1,0 +1,8 @@
+# Bắt buộc
+PySide6>=6.5
+requests>=2.31
+
+# Tuỳ chọn (app vẫn chạy nếu thiếu, tính năng tương ứng sẽ báo rõ)
+lameenc>=1.7          # xuất MP3
+deep-translator>=1.11 # tự dịch tên style mới của engine (thay googletrans — hỏng trên Python >= 3.13)
+pykakasi>=2.2         # phiên âm tên VA mới của engine

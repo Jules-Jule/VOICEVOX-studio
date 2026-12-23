@@ -1,0 +1,51 @@
+# --- Engine nặng bên thứ 3 ---
+VOICEVOX_ENGINE/
+
+# --- Python & Môi trường ảo ---
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+build/
+dist/
+*.spec
+
+# --- File phát sinh khi sử dụng app ---
+logs/
+.autosave/
+output_audio/
+cache/
+*.log
+*.wav
+*.mp3
+*.part
+*.tmp
+
+# --- Cấu hình cá nhân / dữ liệu runtime ---
+# (Bỏ comment nếu bạn không muốn đẩy các file cấu hình máy cá nhân lên)
+settings.json
+ymm4_characters.json
+presets.json
+va_overrides.json
+*cache*.json
+
+# --- OS / IDE ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# --- File nén & backup ---
+*.zip
+*.7z
+*.rar
+*.tar.gz
+
+# --- Khác ---
+# Chỉ chặn 4 file test bị copy dư ở thư mục gốc (vẫn giữ thư mục tests/)
+/_stub.py
+/test_app_stub.py
+/test_core.py
+/test_workers.py
