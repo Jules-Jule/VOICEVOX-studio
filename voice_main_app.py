@@ -19,9 +19,10 @@ from voice_analyzer import ContextAnalyzer
 from voice_api import VoiceVoxAPI
 from voice_cache import NameResolver, VACache, make_default_translator
 from voice_combo_widget import ColorLegend, VAPickerDialog, fill_style_combo, fill_va_combo, tint_item
-from voice_dialogs import SettingsDialog, Ymm4Dialog
+from voice_dialogs import KakiniwaDialog, SettingsDialog, Ymm4Dialog
 from voice_diag import build_report, verify_versions
 from voice_engine import EngineLauncher, find_engine_exe, is_alive
+from voice_kakiniwa import export_kakiniwa_pack
 from voice_knowledge import AGE_VI, norm
 from voice_model import DEFAULTS, ScriptModel, effective
 from voice_presets import PresetStore
@@ -33,7 +34,8 @@ from voice_script_modes import (IchikumiConfig, MODE_AUTO, MODE_ICHIKUMI, MODE_L
 from voice_text import wrap_japanese_lines
 from voice_workers import (AssignThread, AudioCache, AudioPlayer, EngineStartThread, ExportThread, PreviewThread,
                            SpeakerLoaderThread)
-from voice_ymm4 import character_checklist, export_credits, export_ymm4, load_name_map, render_credits, save_name_map
+from voice_ymm4 import (character_checklist, export_credits, export_ymm4, load_name_map,
+                        load_ymm4_characters_json, render_credits, save_name_map)
 
 try:
     from auto_save import AutoSaveManager
@@ -242,8 +244,10 @@ class VoiceTTSApp(QWidget):
         g_script = QGroupBox("Xuất Kịch bản & Credit (không tạo audio)")
         sc = QHBoxLayout(g_script)
         self.btn_ymm4 = QPushButton("Xuất kịch bản YMM4…")
-        self.btn_credits = QPushButton("Xuất Credit VOICEVOX…")
+        self.btn_kakiniwa = QPushButton("Xuất gói Kakiniwa…")
+        self.btn_credits = QPushButton("Xuất Credit…")
         sc.addWidget(self.btn_ymm4)
+        sc.addWidget(self.btn_kakiniwa)
         sc.addWidget(self.btn_credits)
 
         bottom_ops.addWidget(g_audio, 1)
@@ -276,6 +280,7 @@ class VoiceTTSApp(QWidget):
         self.btn_stop.clicked.connect(self.stop_preview)
         self.btn_export.clicked.connect(self.on_export)
         self.btn_ymm4.clicked.connect(self.on_export_ymm4)
+        self.btn_kakiniwa.clicked.connect(self.on_export_kakiniwa)
         self.btn_credits.clicked.connect(self.on_export_credits)
         self.btn_pause.clicked.connect(lambda: self._ctl("pause", "Đã tạm dừng."))
         self.btn_resume.clicked.connect(lambda: self._ctl("resume", "Đang tiếp tục…"))
@@ -311,6 +316,7 @@ class VoiceTTSApp(QWidget):
         f.addSeparator()
         f.addAction(self._act("Xuất &audio…", self.on_export, "Ctrl+E"))
         f.addAction(self._act("Xuất kịch bản &YMM4…", self.on_export_ymm4, "Ctrl+Shift+Y"))
+        f.addAction(self._act("Xuất gói &Kakiniwa (YMM4 Pack)…", self.on_export_kakiniwa, "Ctrl+Shift+K"))
         f.addAction(self._act("Xuất file &Credit VOICEVOX…", self.on_export_credits))
         f.addSeparator()
         self.recent_menu = QMenu("Phục hồi session &gần đây", self)
@@ -1183,6 +1189,9 @@ class VoiceTTSApp(QWidget):
             getattr(th, what)()
             self.status_label.setText(msg)
 
+    def _ymm4_char_map(self):
+        return load_ymm4_characters_json(os.path.join(app_dir(), "ymm4-characters.json"))
+
     def on_export_ymm4(self):
         if not len(self.model):
             self.status_label.setText("Chưa có dữ liệu!")
@@ -1190,7 +1199,7 @@ class VoiceTTSApp(QWidget):
         if not self._ensure_assigned():
             return
         map_path = os.path.join(app_dir(), "ymm4_characters.json")
-        dlg = Ymm4Dialog(self, self.model.lines, self.settings, load_name_map(map_path))
+        dlg = Ymm4Dialog(self, self.model.lines, self.settings, load_name_map(map_path), self._ymm4_char_map())
         if not dlg.exec():
             return
         opts = dlg.options()
@@ -1223,6 +1232,52 @@ class VoiceTTSApp(QWidget):
         QMessageBox.information(self, "Xuất YMM4 xong",
                                 f"Đã ghi {rep['lines']} dòng thoại, {len(rep['characters'])} nhân vật.\n{path}{note}\n\n"
                                 "Trong YMM4: Công cụ → 台本編集/台本読み込み → chọn file → 「タイムラインに追加」.")
+
+    def on_export_kakiniwa(self):
+        if not len(self.model):
+            self.status_label.setText("Chưa có dữ liệu!")
+            return
+        if not self._ensure_assigned():
+            return
+        map_path = os.path.join(app_dir(), "ymm4_characters.json")
+        base = os.path.splitext(os.path.basename(self._file_path))[0] if self._file_path else "kich_ban"
+        dlg = KakiniwaDialog(self, self.model.lines, self.settings, load_name_map(map_path), self._ymm4_char_map(),
+                             default_title=base, default_gap=self.sp_delay.value())
+        if not dlg.exec():
+            return
+        opts = dlg.options()
+        parent_dir = QFileDialog.getExistingDirectory(self, "Chọn thư mục chứa gói Kakiniwa", self.settings["last_dir"])
+        if not parent_dir:
+            return
+        pack_dir = os.path.join(parent_dir, f"{base}_kakiniwa")
+        try:
+            rep = export_kakiniwa_pack(self.model.lines, pack_dir, opts)
+            save_name_map(map_path, {**load_name_map(map_path), **opts.name_map})
+            for k, v in (("kakiniwa_layer_mode", opts.voice_layer_mode),
+                         ("kakiniwa_split_mode", opts.split_mode),
+                         ("kakiniwa_max_chars", opts.max_chars),
+                         ("kakiniwa_copy_assets", opts.copy_assets),
+                         ("kakiniwa_stage_headers", opts.include_stage_headers),
+                         ("kakiniwa_bg_path", opts.bg_path),
+                         ("kakiniwa_bgm_path", opts.bgm_path),
+                         ("kakiniwa_header_se", opts.header_se_path),
+                         ("ymm4_narrator_name", opts.narrator_name)):
+                self.settings[k] = v
+            self.settings["last_dir"] = parent_dir
+            self.settings.save()
+        except Exception as e:
+            log.exception("Lỗi xuất gói Kakiniwa")
+            QMessageBox.critical(self, "Xuất gói Kakiniwa thất bại", str(e))
+            return
+        self.status_label.setText(f"Đã xuất gói Kakiniwa: {rep['serifs']} thoại, {len(rep['characters'])} nhân vật → {pack_dir}")
+        r = QMessageBox.question(
+            self, "Xuất gói Kakiniwa xong",
+            f"Đã ghi {rep['events']} sự kiện ({rep['serifs']} câu thoại, {len(rep['characters'])} nhân vật):\n{rep['path']}\n\n"
+            "Trong YMM4: mở plugin 「書き庭 台本インポート」 → chọn thư mục gói này.\n\nMở thư mục gói?",
+            SB.Yes | SB.No,
+        )
+        if r == SB.Yes:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(pack_dir))
 
     def on_export_credits(self):
         text = render_credits(self.model.lines)

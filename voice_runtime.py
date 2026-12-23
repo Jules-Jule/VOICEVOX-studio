@@ -46,6 +46,14 @@ class Settings:
         "ymm4_split_sentences": True,
         "ymm4_narrator_name": "",
         "ymm4_wrap_mode": "sentence",
+        "kakiniwa_layer_mode": "perCharacter",
+        "kakiniwa_split_mode": "pack40",
+        "kakiniwa_max_chars": 40,
+        "kakiniwa_copy_assets": True,
+        "kakiniwa_stage_headers": False,
+        "kakiniwa_bg_path": "",
+        "kakiniwa_bgm_path": "",
+        "kakiniwa_header_se": "",
     }
 
     def __init__(self, path=None):

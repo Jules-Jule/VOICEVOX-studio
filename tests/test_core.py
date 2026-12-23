@@ -425,5 +425,55 @@ class Wrap40AndCreditTests(unittest.TestCase):
         m.undo()
         self.assertEqual(len(m), 1)
 
+class KakiniwaTests(unittest.TestCase):
+    def test_ymm4_char_map_and_json_loader(self):
+        import json
+        from voice_ymm4 import YMM4_CHAR_MAP, load_ymm4_characters_json, resolve_ymm4_name
+        self.assertEqual(YMM4_CHAR_MAP["小夜/SAYO"], "Sayo")
+        self.assertEqual(YMM4_CHAR_MAP["櫻歌ミコ"], "VOICEVOX/櫻歌ミコ - Ouka Miko")
+        self.assertEqual(resolve_ymm4_name("四国めたん", "ノーマル"), "四国めたん - Shikoku Metan")
+        self.assertEqual(resolve_ymm4_name("No.7", "読み聞かせ"), "No.7（読み聞かせ）")
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "ymm4-characters.json")
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({"characters": [
+                    {"name": "Custom Sayo", "voice": {"Display": "VOICEVOX / 小夜/SAYO"}},
+                ]}, f, ensure_ascii=False)
+            cmap = load_ymm4_characters_json(p)
+            self.assertEqual(cmap["小夜/SAYO"], "Custom Sayo")
+
+    def test_export_kakiniwa_pack_spec_v1(self):
+        import json
+        from voice_kakiniwa import KakiniwaOptions, export_kakiniwa_pack
+        from voice_model import make_line
+        with tempfile.TemporaryDirectory() as d:
+            se_src = os.path.join(d, "ting.wav")
+            with open(se_src, "wb") as f:
+                f.write(b"RIFF\x00\x00\x00\x00WAVE")
+            pack_dir = os.path.join(d, "out_pack")
+            lines = [
+                make_line("口コミ1（65歳・女性）", va="四国めたん", style="ノーマル", section="header", group=1, narrator=True),
+                make_line("彼は「もう大丈夫だよ」と言って、静かに部屋を出て行ったのですが、誰も気づきませんでした。",
+                          va="波音リツ", style="ノーマル", section="body", group=1, settings={"delay": 1.2, "speed": 1.1}),
+            ]
+            opts = KakiniwaOptions(title="Test", episode="Ep1", serif_gap=0.2, split_mode="pack40", max_chars=40,
+                                   header_se_path=se_src, copy_assets=True, include_stage_headers=True)
+            rep = export_kakiniwa_pack(lines, pack_dir, opts)
+            with open(rep["path"], "rb") as f:
+                raw = f.read()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+            data = json.loads(raw.decode("utf-8"))
+            self.assertEqual(data["version"], 1)
+            self.assertEqual(data["characters"][0]["ymm4Name"], "四国めたん - Shikoku Metan")
+            self.assertEqual(data["characters"][1]["ymm4Name"], "波音リツ - Namine Ritsu")
+            for ch in data["characters"]:
+                for pv in ch["voice"]["params"].values():
+                    self.assertIsInstance(pv, (int, float))
+            serifs = [e for e in data["events"] if e["type"] == "serif"]
+            self.assertEqual(serifs[0]["se"][0]["path"], "assets/se/ting.wav")
+            self.assertTrue(os.path.isfile(os.path.join(pack_dir, "assets", "se", "ting.wav")))
+            self.assertAlmostEqual(serifs[-1]["pause"], 1.0, places=2)
+            self.assertTrue(all(len(e["text"]) <= 40 for e in serifs))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
