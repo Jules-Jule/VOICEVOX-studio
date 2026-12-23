@@ -11,8 +11,9 @@ import sys
 from PySide6.QtCore import QItemSelectionModel, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox,
-                               QHBoxLayout, QInputDialog, QLabel, QMenu, QMenuBar, QMessageBox, QProgressBar,
-                               QPushButton, QSlider, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMenu, QMenuBar, QMessageBox,
+                               QProgressBar, QPushButton, QSlider, QTableWidget, QTableWidgetItem, QVBoxLayout,
+                               QWidget)
 
 from voice_analyzer import ContextAnalyzer
 from voice_api import VoiceVoxAPI
@@ -27,11 +28,12 @@ from voice_presets import PresetStore
 from voice_runtime import (APP_NAME, APP_VERSION, Settings, app_dir, disable_hang_watchdog, enable_hang_watchdog,
                            install_excepthook, setup_logging)
 from voice_script_io import ScriptLoadError, load_script
-from voice_script_modes import (IchikumiConfig, MODE_AUTO, MODE_ICHIKUMI, MODE_LABELS, VoiceRef, assign, detect_mode,
-                                is_narrator_line, is_narrator_name)
-from voice_workers import (AudioCache, AudioPlayer, EngineStartThread, ExportThread, PreviewThread,
+from voice_script_modes import (IchikumiConfig, MODE_AUTO, MODE_ICHIKUMI, MODE_LABELS, MODE_MULTI, VoiceRef, assign,
+                                detect_mode, is_narrator_line, is_narrator_name)
+from voice_text import wrap_japanese_lines
+from voice_workers import (AssignThread, AudioCache, AudioPlayer, EngineStartThread, ExportThread, PreviewThread,
                            SpeakerLoaderThread)
-from voice_ymm4 import character_checklist, export_ymm4, load_name_map, save_name_map
+from voice_ymm4 import character_checklist, export_credits, export_ymm4, load_name_map, render_credits, save_name_map
 
 try:
     from auto_save import AutoSaveManager
@@ -71,7 +73,7 @@ class VoiceTTSApp(QWidget):
         super().__init__()
         self.settings = settings or Settings()
         self.launcher = launcher
-        self.setGeometry(150, 100, 1320, 820)
+        self.setGeometry(150, 100, 1320, 840)
         self.setAcceptDrops(True)
 
         self.api = VoiceVoxAPI(self.settings["engine_host"])
@@ -82,7 +84,7 @@ class VoiceTTSApp(QWidget):
         self.presets = PresetStore(os.path.join(app_dir(), "presets.json"))
         self.audio_cache = AudioCache()
         self.player = AudioPlayer(self)
-        self.auto_save = AutoSaveManager(app_dir())
+        self.auto_save = AutoSaveManager(os.path.join(app_dir(), ".autosave"))
         self.speakers = []
         self._file_path = ""
         self._pending_assign = False
@@ -147,6 +149,13 @@ class VoiceTTSApp(QWidget):
         self.table.setColumnWidth(COL_STT, 45); self.table.setColumnWidth(COL_TEXT, 520)
         self.table.setColumnWidth(COL_VA, 190); self.table.setColumnWidth(COL_STYLE, 130)
         self.table.setColumnWidth(COL_ROLE, 90); self.table.setColumnWidth(COL_CUSTOM, 32)
+        hdr = self.table.horizontalHeader()
+        hdr.setStretchLastSection(False)
+        hdr.setMinimumSectionSize(28)
+        hdr.setSectionResizeMode(COL_STT, QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(COL_TEXT, QHeaderView.ResizeMode.Stretch)
+        for col in (COL_VA, COL_STYLE, COL_ROLE, COL_CUSTOM):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
         root.addWidget(self.table, 1)
         self.lbl_summary = QLabel("")
         root.addWidget(self.lbl_summary)
@@ -204,16 +213,20 @@ class VoiceTTSApp(QWidget):
         self.btn_save_preset = QPushButton("Lưu preset")
         self.btn_del_preset = QPushButton("Xoá preset")
         self.btn_apply_preset = QPushButton("Áp preset cho dòng chọn")
+        self.btn_wrap40 = QPushButton("Bẻ dòng ≤ 40 ký tự (Ctrl+L)")
+        self.btn_wrap40.setToolTip("Tự tách/bẻ các dòng đang chọn (hoặc toàn bảng) theo 4 mức ≤ 40 ký tự + Kinsoku")
         for w in (QLabel("Preset:"), self.cb_preset, self.btn_save_preset, self.btn_del_preset, self.btn_apply_preset):
             pr.addWidget(w)
         pr.addStretch()
+        pr.addWidget(self.btn_wrap40)
         root.addLayout(pr)
 
-        ac = QHBoxLayout()
+        bottom_ops = QHBoxLayout()
+        g_audio = QGroupBox("Nghe thử & Xuất Audio (VOICEVOX)")
+        ac = QHBoxLayout(g_audio)
         self.btn_preview = QPushButton("Nghe thử")
         self.btn_stop = QPushButton("Dừng nghe (Esc)")
-        self.btn_export = QPushButton("Xuất audio")
-        self.btn_ymm4 = QPushButton("Xuất kịch bản YMM4…")
+        self.btn_export = QPushButton("Xuất audio (Ctrl+E)")
         self.btn_pause, self.btn_resume, self.btn_cancel = QPushButton("Tạm dừng"), QPushButton("Tiếp tục"), QPushButton("Huỷ xuất")
         self.cmb_format = QComboBox(); self.cmb_format.addItems(["WAV", "MP3", "Cả WAV và MP3"])
         self.cmb_format.setCurrentText({"wav": "WAV", "mp3": "MP3", "both": "Cả WAV và MP3"}.get(
@@ -223,9 +236,20 @@ class VoiceTTSApp(QWidget):
         self.cmb_meta = QComboBox(); self.cmb_meta.addItems(["json", "csv", "txt"])
         for lbl, w in (("Định dạng:", self.cmb_format), ("kbps:", self.cmb_bitrate), ("Meta:", self.cmb_meta)):
             ac.addWidget(QLabel(lbl)); ac.addWidget(w)
-        for w in (self.btn_preview, self.btn_stop, self.btn_export, self.btn_ymm4, self.btn_pause, self.btn_resume, self.btn_cancel):
+        for w in (self.btn_preview, self.btn_stop, self.btn_export, self.btn_pause, self.btn_resume, self.btn_cancel):
             ac.addWidget(w)
-        root.addLayout(ac)
+
+        g_script = QGroupBox("Xuất Kịch bản & Credit (không tạo audio)")
+        sc = QHBoxLayout(g_script)
+        self.btn_ymm4 = QPushButton("Xuất kịch bản YMM4…")
+        self.btn_credits = QPushButton("Xuất Credit VOICEVOX…")
+        sc.addWidget(self.btn_ymm4)
+        sc.addWidget(self.btn_credits)
+
+        bottom_ops.addWidget(g_audio, 1)
+        bottom_ops.addWidget(g_script)
+        root.addLayout(bottom_ops)
+
         self.progress = QProgressBar(); self.progress.setValue(0)
         self.status_label = QLabel("Sẵn sàng.")
         root.addWidget(self.progress); root.addWidget(self.status_label)
@@ -246,11 +270,13 @@ class VoiceTTSApp(QWidget):
         self.btn_save_preset.clicked.connect(self.save_preset)
         self.btn_del_preset.clicked.connect(self.delete_preset)
         self.btn_apply_preset.clicked.connect(lambda: self.apply_preset_to_rows(self._sel_rows()))
+        self.btn_wrap40.clicked.connect(lambda: self.wrap_rows_40(self._sel_rows()))
         self.cb_preset.currentIndexChanged.connect(self._on_preset_selected)
         self.btn_preview.clicked.connect(self.on_preview)
         self.btn_stop.clicked.connect(self.stop_preview)
         self.btn_export.clicked.connect(self.on_export)
         self.btn_ymm4.clicked.connect(self.on_export_ymm4)
+        self.btn_credits.clicked.connect(self.on_export_credits)
         self.btn_pause.clicked.connect(lambda: self._ctl("pause", "Đã tạm dừng."))
         self.btn_resume.clicked.connect(lambda: self._ctl("resume", "Đang tiếp tục…"))
         self.btn_cancel.clicked.connect(lambda: self._ctl("cancel", "Đang huỷ…"))
@@ -283,8 +309,9 @@ class VoiceTTSApp(QWidget):
         f.addAction(self._act("&Mở kịch bản…", self.choose_file, QKeySequence.StandardKey.Open))
         f.addAction(self._act("Phiên &mới (xoá kịch bản hiện tại)", self.new_session, QKeySequence.StandardKey.New))
         f.addSeparator()
-        f.addAction(self._act("Xuất &audio…", self.on_export, "Ctrl+S"))
+        f.addAction(self._act("Xuất &audio…", self.on_export, "Ctrl+E"))
         f.addAction(self._act("Xuất kịch bản &YMM4…", self.on_export_ymm4, "Ctrl+Shift+Y"))
+        f.addAction(self._act("Xuất file &Credit VOICEVOX…", self.on_export_credits))
         f.addSeparator()
         self.recent_menu = QMenu("Phục hồi session &gần đây", self)
         f.addMenu(self.recent_menu)
@@ -300,6 +327,7 @@ class VoiceTTSApp(QWidget):
         e.addAction(self._act("Chọn tất cả", lambda: self._select_rows(list(range(len(self.model)))), "Ctrl+A", table_ctx=True))
         e.addAction(self._act("Gán VA/Style…", lambda: self._pick_va(self._sel_rows()), "Ctrl+G", table_ctx=True))
         e.addAction(self._act("Áp preset…", lambda: self.apply_preset_to_rows(self._sel_rows()), "Ctrl+P", table_ctx=True))
+        e.addAction(self._act("Bẻ dòng dài ≤ 40 ký tự…", lambda: self.wrap_rows_40(self._sel_rows()), "Ctrl+L", table_ctx=True))
         e.addAction(self._act("Sửa nội dung…", lambda: self.edit_text(self._sel_rows()), "F2", table_ctx=True))
         e.addAction(self._act("Chèn dòng trên", lambda: self.insert_rows(self._sel_rows(), True), "Ins", table_ctx=True))
         e.addAction(self._act("Chèn dòng dưới", lambda: self.insert_rows(self._sel_rows(), False), "Shift+Ins", table_ctx=True))
@@ -540,7 +568,6 @@ class VoiceTTSApp(QWidget):
         self._update_summary()
 
     def refresh_custom(self, rows):
-        """Chỉ vẽ lại cột ⚙️ khi kéo slider thông số để tránh khựng bảng."""
         self._refreshing = True
         for i in rows:
             if 0 <= i < len(self.model):
@@ -674,7 +701,13 @@ class VoiceTTSApp(QWidget):
         self._pending_assign = False
         if self.model.dirty:
             return
-        new = self._run_assign(list(self.model.lines))
+        lines = list(self.model.lines)
+        mode = self.cb_mode.currentData() or MODE_AUTO
+        eff = detect_mode([l.text for l in lines]) if mode == MODE_AUTO else mode
+        if eff == MODE_MULTI and len(lines) > 80:
+            self._start_assign_async(lines, is_initial=True)
+            return
+        new = self._run_assign(lines)
         self.model.load(new)
         self.refresh_table([])
 
@@ -701,9 +734,50 @@ class VoiceTTSApp(QWidget):
         if not self.speakers:
             self.status_label.setText("Chưa có danh sách giọng (engine chưa sẵn sàng).")
             return
-        new = self._run_assign(list(self.model.lines))
+        lines = list(self.model.lines)
+        mode = self.cb_mode.currentData() or MODE_AUTO
+        eff = detect_mode([l.text for l in lines]) if mode == MODE_AUTO else mode
+        if eff == MODE_MULTI and len(lines) > 80:
+            self._start_assign_async(lines, is_initial=False)
+            return
+        new = self._run_assign(lines)
         self.model.set_all(new, "Gán lại VA")
         self.refresh_table()
+
+    def _start_assign_async(self, lines, is_initial=False):
+        self.btn_reassign.setEnabled(False)
+        self.status_label.setText(f"Đang phân tích ngữ cảnh ({len(lines)} dòng)…")
+        th = AssignThread(lines, self.speakers, self.analyzer, is_initial=is_initial)
+        th.progress.connect(self._on_assign_progress)
+        th.done.connect(self._on_assign_done)
+        self._keep(th).start()
+
+    def _on_assign_progress(self, cur, total):
+        if total > 0 and (cur == total or cur % 50 == 0):
+            self.status_label.setText(f"Đang phân tích ngữ cảnh… ({cur}/{total})")
+
+    def _on_assign_done(self, new_lines, rep, is_initial):
+        self.btn_reassign.setEnabled(True)
+        if is_initial:
+            if not self.model.dirty:
+                self.model.load(new_lines)
+        else:
+            self.model.set_all(new_lines, "Gán lại VA")
+        self._apply_assign_report(new_lines, rep)
+        self.refresh_table([] if is_initial else None)
+
+    def _apply_assign_report(self, new, rep):
+        blank = len(rep.get("blank", []))
+        msg = f"Đã gán {len(new) - blank}/{len(new)} dòng • chế độ: {MODE_LABELS.get(rep['mode'], rep['mode'])}"
+        if rep.get("testimonials"):
+            msg += f" • {rep['testimonials']} testimonial (đọc được {rep['testimonials']}/{rep.get('header_candidates', '?')} dòng 口コミ)"
+        if blank:
+            msg += f" • {blank} dòng CHƯA gán (tô vàng)"
+        self.status_label.setText(msg)
+        self._last_report = rep
+        warns = rep.get("warnings", [])
+        if warns:
+            QMessageBox.information(self, "Lưu ý khi gán VA", "\n".join(warns[:10]) + ("\n…" if len(warns) > 10 else ""))
 
     def _run_assign(self, lines):
         mode = self.cb_mode.currentData() or MODE_AUTO
@@ -718,17 +792,7 @@ class VoiceTTSApp(QWidget):
                               IchikumiConfig(unknown_gender=self.settings["ichikumi_unknown_gender"]))
         finally:
             QApplication.restoreOverrideCursor()
-        blank = len(rep.get("blank", []))
-        msg = f"Đã gán {len(new) - blank}/{len(new)} dòng • chế độ: {MODE_LABELS.get(rep['mode'], rep['mode'])}"
-        if rep.get("testimonials"):
-            msg += f" • {rep['testimonials']} testimonial (đọc được {rep['testimonials']}/{rep.get('header_candidates', '?')} dòng 口コミ)"
-        if blank:
-            msg += f" • {blank} dòng CHƯA gán (tô vàng)"
-        self.status_label.setText(msg)
-        self._last_report = rep
-        warns = rep.get("warnings", [])
-        if warns:
-            QMessageBox.information(self, "Lưu ý khi gán VA", "\n".join(warns[:10]) + ("\n…" if len(warns) > 10 else ""))
+        self._apply_assign_report(new, rep)
         return new
 
     def _narrator_ref(self):
@@ -880,6 +944,17 @@ class VoiceTTSApp(QWidget):
                     self.model.replace_text(r, cleaned)
         self.refresh_table()
 
+    def wrap_rows_40(self, rows):
+        if not len(self.model):
+            return
+        targets = rows if rows else list(range(len(self.model)))
+        uids = self.model.split_lines(targets, lambda t: wrap_japanese_lines(t, 40), zero_mid_delay=True)
+        if not uids:
+            self.status_label.setText("Các dòng được chọn đều đã ≤ 40 ký tự (hoặc không tách được thêm).")
+            return
+        self.refresh_table(uids)
+        self.status_label.setText(f"Đã bẻ thành {len(uids)} dòng ngắn (≤ 40 ký tự, giữ nguyên VA/vai trò — Undo được).")
+
     def delete_rows(self, rows):
         if rows and self.model.delete(rows):
             self.refresh_table([])
@@ -913,6 +988,7 @@ class VoiceTTSApp(QWidget):
         m.addAction("Gán giọng đang chọn ở khung dưới", lambda: self._apply_current_voice(rows))
         m.addAction("Áp preset…", lambda: self.apply_preset_to_rows(rows))
         m.addSeparator()
+        m.addAction("Bẻ dòng dài ≤ 40 ký tự", lambda: self.wrap_rows_40(rows))
         m.addAction("Chèn dòng trên", lambda: self.insert_rows(rows, True))
         m.addAction("Chèn dòng dưới", lambda: self.insert_rows(rows, False))
         m.addAction("Sửa nội dung…", lambda: self.edit_text(rows))
@@ -1075,7 +1151,7 @@ class VoiceTTSApp(QWidget):
         self.stop_preview()
         self.progress.setValue(0)
         self._set_export_running(True)
-        self.status_label.setText("Đang xuất…")
+        self.status_label.setText("Đang xuất audio…")
         th = ExportThread(self.api, data, outdir, base, meta, self.cmb_meta.currentText(), export_meta,
                           self.sp_lead.value(), self.sp_tail.value(), fmt, int(self.cmb_bitrate.currentText()),
                           cache=self.audio_cache)
@@ -1097,6 +1173,7 @@ class VoiceTTSApp(QWidget):
 
     def _set_export_running(self, running):
         self.btn_export.setEnabled(not running)
+        self.progress.setFormat("Đang xuất audio… %p%" if running else "%p%")
         for b in (self.btn_pause, self.btn_resume, self.btn_cancel):
             b.setEnabled(running)
 
@@ -1134,7 +1211,8 @@ class VoiceTTSApp(QWidget):
                 note = f"\nDanh sách nhân vật cần tạo: {cl}"
             for k, v in (("ymm4_format", opts.fmt), ("ymm4_encoding", opts.encoding),
                          ("ymm4_max_chars", opts.max_chars), ("ymm4_section_comments", opts.section_comments),
-                         ("ymm4_split_sentences", opts.split_sentences), ("ymm4_narrator_name", opts.narrator_name)):
+                         ("ymm4_split_sentences", opts.split_sentences), ("ymm4_narrator_name", opts.narrator_name),
+                         ("ymm4_wrap_mode", opts.wrap_mode)):
                 self.settings[k] = v
             self.settings.save()
         except Exception as e:
@@ -1145,6 +1223,24 @@ class VoiceTTSApp(QWidget):
         QMessageBox.information(self, "Xuất YMM4 xong",
                                 f"Đã ghi {rep['lines']} dòng thoại, {len(rep['characters'])} nhân vật.\n{path}{note}\n\n"
                                 "Trong YMM4: Công cụ → 台本編集/台本読み込み → chọn file → 「タイムラインに追加」.")
+
+    def on_export_credits(self):
+        text = render_credits(self.model.lines)
+        if not text:
+            self.status_label.setText("Chưa có VA nào được gán để tạo credit.")
+            return
+        base = os.path.splitext(os.path.basename(self._file_path))[0] if self._file_path else "output"
+        default = os.path.join(self.settings["last_dir"] or "", f"{base}_credit.txt")
+        path, _ = QFileDialog.getSaveFileName(self, "Lưu Credit VOICEVOX", default, "Text (*.txt)")
+        if not path:
+            return
+        try:
+            cnt = export_credits(self.model.lines, path)
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi ghi credit", str(e))
+            return
+        self.status_label.setText(f"Đã ghi {cnt} dòng credit VOICEVOX → {path}")
+        QMessageBox.information(self, "Credit VOICEVOX", f"Đã lưu {cnt} nhân vật vào:\n{path}\n\n{text}")
 
     def _do_autosave(self):
         if not self.model.dirty or not len(self.model):

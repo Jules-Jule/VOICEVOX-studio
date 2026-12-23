@@ -358,6 +358,34 @@ class EngineStartThread(QThread):
             self.ready.emit(False, f"Không chạy được engine: {e}")
 
 
+class AssignThread(QThread):
+    """Phân tích ngữ cảnh chế độ Multi trên luồng nền để không đơ giao diện với kịch bản lớn."""
+    progress = Signal(int, int)
+    done = Signal(list, dict, bool)
+
+    def __init__(self, lines, speakers, analyzer, is_initial=False, parent=None):
+        super().__init__(parent)
+        self.lines, self.speakers, self.analyzer, self.is_initial = list(lines), speakers, analyzer, is_initial
+
+    def run(self):
+        from voice_script_modes import MODE_MULTI
+        self.analyzer.reset()
+        texts = [ln.text for ln in self.lines]
+        results = self.analyzer.analyze_script(texts, self.speakers, progress=self.progress.emit)
+        out, report = [], {"mode": MODE_MULTI, "blank": [], "low_confidence": []}
+        for i, (ln, r) in enumerate(zip(self.lines, results)):
+            if not r:
+                out.append(ln.with_(va="", style="", narrator=False, warn=True, note="Không tìm được VA phù hợp"))
+                report["blank"].append(i)
+                continue
+            low = bool(r.get("low_confidence"))
+            if low:
+                report["low_confidence"].append(i)
+            out.append(ln.with_(va=r["va_name"], style=r["style_name"], narrator=False, warn=low,
+                                note=r.get("debug_info", "")[:160]))
+        self.done.emit(out, report, self.is_initial)
+
+
 class QtAudioPlayer(QObject):
     idle = Signal()
 
@@ -493,7 +521,6 @@ class WinAudioPlayer:
             log.exception("PlaySound(PURGE) lỗi")
 
     def _coalesce_silence(self, sess, wav):
-        """Gộp các đoạn WAV chỉ toàn im lặng đang chờ ngay sau vào cuối đoạn hiện tại để tránh tiếng tách."""
         try:
             fmt, frames = read_wav(wav)
         except Exception:

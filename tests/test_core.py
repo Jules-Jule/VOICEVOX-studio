@@ -391,6 +391,39 @@ class EngineTests(unittest.TestCase):
         L.start(); ok, msg = L.wait_ready(timeout=10)
         self.assertFalse(ok); self.assertIn("thoát sớm", msg)
 
+class Wrap40AndCreditTests(unittest.TestCase):
+    def test_wrap_40_levels_and_kinsoku(self):
+        from voice_text import is_kinsoku_safe, wrap_japanese_lines
+        self.assertEqual(wrap_japanese_lines("短い文です。", 40), ["短い文です。"])
+        s2 = "十文字くらい。十五文字くらいの文です。さらに長い文が続きますがどうでしょうか。"
+        out2 = wrap_japanese_lines(s2, 40)
+        self.assertTrue(all(len(x) <= 40 for x in out2))
+        self.assertEqual("".join(out2), s2)
+        s3 = "彼は「もう大丈夫だよ」と言って、静かに部屋を出て行ったのですが、誰も気づきませんでした。"
+        out3 = wrap_japanese_lines(s3, 40)
+        self.assertTrue(all(len(x) <= 40 for x in out3))
+        self.assertFalse(any(x.startswith("と言って") for x in out3))
+        s4 = "昨日東京都庁の会議室で新しい介護保険制度について三時間ほど話し合いが行われました。"
+        out4 = wrap_japanese_lines(s4, 40)
+        self.assertTrue(all(len(x) <= 40 for x in out4))
+        self.assertEqual("".join(out4), s4)
+        for a, b in zip(out4, out4[1:]):
+            self.assertTrue(is_kinsoku_safe(a, b))
+
+    def test_model_split_lines_and_credits(self):
+        from voice_model import ScriptModel, make_line
+        from voice_text import wrap_japanese_lines
+        from voice_ymm4 import render_credits
+        m = ScriptModel()
+        m.load([make_line("彼は「もう大丈夫だよ」と言って、静かに部屋を出て行ったのですが、誰も気づきませんでした。", va="青山龍星", style="ノーマル", group=5, section="body")])
+        uids = m.split_lines([0], lambda t: wrap_japanese_lines(t, 40))
+        self.assertEqual(len(uids), 2)
+        self.assertEqual(m.lines[0].group, 5)
+        self.assertEqual(m.lines[0].settings.get("delay"), 0.0)
+        self.assertNotIn("delay", m.lines[1].settings)
+        self.assertEqual(render_credits(m.lines), "VOICEVOX:青山龍星\n")
+        m.undo()
+        self.assertEqual(len(m), 1)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

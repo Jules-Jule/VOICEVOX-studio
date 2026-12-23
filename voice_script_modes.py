@@ -100,30 +100,16 @@ def segment_ichikumi(lines, cfg=None):
             seg.append(["body", cur_hdr["group"], cur_hdr])
     if group:
         last_idx = [i for i, s in enumerate(seg) if s[0] == "header"][-1]
-        paras, cur_start = [], None
         para = 0
         for i in range(last_idx + 2, len(lines)):
             if lines[i].blank_before:
-                if cur_start is not None:
-                    paras.append((cur_start, i))
                 para += 1
-                cur_start = i
-            elif para >= 1 and cur_start is None:
-                cur_start = i
-        if cur_start is not None:
-            paras.append((cur_start, len(lines)))
-        if paras:
-            outro_from = None
-            for s_i, e_i in paras:
-                p_txt = " ".join(l.text for l in lines[s_i:e_i]).strip()
-                if OUTRO_KEYWORDS.search(p_txt) or _OUTRO_LEAD.match(p_txt):
-                    outro_from = s_i
+            if para >= 1:
+                tail_text = " ".join(l.text for l in lines[i:])
+                if cfg.trailing_paragraphs_are_outro or OUTRO_KEYWORDS.search(tail_text):
+                    for j in range(i, len(lines)):
+                        seg[j] = ["outro", 0, None]
                     break
-            if outro_from is None and cfg.trailing_paragraphs_are_outro:
-                outro_from = paras[-1][0]
-            if outro_from is not None:
-                for j in range(outro_from, len(lines)):
-                    seg[j] = ["outro", 0, None]
     return [tuple(s) for s in seg]
 
 
