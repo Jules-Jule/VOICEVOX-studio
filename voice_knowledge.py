@@ -8,6 +8,7 @@ va_knowledge.py — NGUỒN SỰ THẬT DUY NHẤT về giới tính / độ tu�
 - Chỉ chứa dữ liệu thuần Python (không phụ thuộc Qt / VOICEVOX) nên test được offline.
 - Muốn chỉnh tay: tạo file `va_overrides.json` cạnh chương trình (xem load_overrides()).
 """
+import sys
 import json
 import os
 import unicodedata
@@ -169,35 +170,27 @@ STYLE_VI_SEED = {
 STYLE_VI_SEED = {norm(k): v for k, v in STYLE_VI_SEED.items()}
 
 
+def _base_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 def load_overrides(path=None):
-    """
-    Nạp `va_overrides.json` (nếu có) để người dùng tự sửa mà không động vào code. Ví dụ:
-    {
-      "猫使アル": {"gender": "female", "ages": ["adult"], "style_ages": {"おちつき": ["old"]}},
-      "青山龍星": {"ages": ["adult", "old"]}
-    }
-    Trả về số VA đã áp dụng. Gọi 1 lần lúc khởi động.
-    """
-    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "va_overrides.json")
-    if not os.path.exists(path):
-        return 0
+    path = path or os.path.join(_base_dir(), "va_overrides.json")
+    if not os.path.isfile(path):
+        return False
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except Exception as e:                     # file hỏng → bỏ qua, không làm sập app
-        print(f"[va_knowledge] va_overrides.json lỗi, bỏ qua: {e}")
-        return 0
-    n = 0
-    for name, o in data.items():
-        p = PROFILE.get(norm(name))
-        if not p:
+    except Exception:
+        return False
+    for raw_name, ov in data.items():
+        if not isinstance(ov, dict):
             continue
-        if "gender" in o:
-            p["gender"] = o["gender"]
-        if "ages" in o:
-            p["ages"] = tuple(a for a in o["ages"] if a in AGES) or p["ages"]
-        if "style_ages" in o:
-            for s, ages in o["style_ages"].items():
-                p["style_ages"][norm(s)] = tuple(a for a in ages if a in AGES)
-        n += 1
-    return n
+        cur = dict(PROFILE.get(norm(raw_name), {"gender": "unknown", "ages": ("adult",), "quirk": False, "flair": {}, "style_ages": {}}))
+        for k in ("gender", "ages", "quirk", "flair", "style_ages"):
+            if k in ov:
+                cur[k] = tuple(ov[k]) if k == "ages" else ov[k]
+        PROFILE[norm(raw_name)] = cur
+    return True

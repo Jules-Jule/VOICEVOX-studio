@@ -96,6 +96,8 @@ class AppTests(unittest.TestCase):
 
     def test_preview_interrupts_previous(self):
         a = self.app; self.mk_narrator(); a._open_path(SAMPLE)
+        import voice_workers as _W
+        a.player.cleanup(); a.player = _W.QtAudioPlayer(a)
         a.table.select_rows([2]); a.on_preview(); s1 = a.player.session
         self.assertTrue(a.player._player.played)                                          # đã phát đoạn đầu
         a.table.select_rows([4]); a.on_preview(); self.assertEqual(a.player.session, s1 + 1)

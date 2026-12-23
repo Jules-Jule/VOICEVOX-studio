@@ -18,6 +18,7 @@ Cấu trúc file cache
   }
   src = "fallback" nghĩa là chưa dịch được (offline/chưa cài bộ dịch) → sẽ tự thử lại lần sau.
 """
+import sys
 import hashlib
 import json
 import os
@@ -28,8 +29,8 @@ from voice_knowledge import (AGE_VI, AGES, GENDER_VI, STYLE_VI_SEED, ages_of, ge
                           latin_of, norm, profile_of)
 
 SCHEMA = 1
-_DEFAULT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "va_name_cache.json")
-
+_BASE_DIR = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+_DEFAULT_PATH = os.path.join(_BASE_DIR, "va_name_cache.json")
 
 # ------------------------------------------------------------------
 # Bộ dịch tuỳ chọn (googletrans hỏng trên Python >= 3.13 → dùng deep-translator nếu có)

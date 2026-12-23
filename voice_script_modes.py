@@ -1,18 +1,6 @@
 # -*- coding: utf-8 -*-
 """
 voice_script_modes.py — CÁC CHẾ ĐỘ GÁN VA + NARRATOR
-
-Chế độ
-  auto      Tự nhận diện: thấy cấu trúc `口コミx（yy歳・nghề・男性/女性）` ≥ 2 lần → Ichikumi, ngược lại → Multi.
-  mono      Độc thoại: một giọng duy nhất cho cả kịch bản (Narrator nếu có, không thì analyzer chọn 1 VA).
-  multi     Nhiều người nói: ContextAnalyzer (đại từ, vĩ tố, nhãn nhân vật, cảnh…).
-  ichikumi  Kịch bản Ichikumi (tiêu đề chịu được thiếu nghề; giới tính 男女/夫婦 → để trống hoặc theo tuỳ chọn): Narrator đọc intro + dòng tiêu đề `口コミ…` + outro; MỖI testimonial do ĐÚNG 1 VA
-            (chọn theo giới tính & tuổi ghi trong tiêu đề) đọc từ đầu tới tiêu đề kế tiếp.
-  off       Tắt tự động gán: mọi dòng dùng giọng Narrator (nếu có) hoặc giọng đang chọn trên UI.
-
-Quy tắc: không tìm được VA phù hợp ⇒ để TRỐNG (+ cờ warn để tô vàng), không đoán bừa.
-
-Narrator: một preset có tên chứa "narrator" / "MC" / "ナレーター" là preset Narrator.
 """
 import re
 from dataclasses import dataclass, field
@@ -30,18 +18,15 @@ MODE_LABELS = {
     MODE_OFF: "Tắt tự động gán (dùng Narrator / giọng đang chọn)",
 }
 
-# ------------------------------------------------------------------ Narrator
 _NARRATOR_RX = re.compile(r"narrator|ナレーター|ナレ|(?<![A-Za-z])mc(?![A-Za-z])", re.IGNORECASE)
 
 
 def is_narrator_name(name):
-    """Tên (preset/VA) có chứa narrator / MC / ナレーター → được coi là giọng Narrator."""
     return bool(name and _NARRATOR_RX.search(name))
 
 
 @dataclass
 class VoiceRef:
-    """Một giọng đầy đủ: VA + style (tên JP) + thông số + tên preset."""
     va: str
     style: str
     settings: dict = field(default_factory=dict)
@@ -52,24 +37,17 @@ def is_narrator_line(line):
     return bool(line.narrator or is_narrator_name(line.preset))
 
 
-# ------------------------------------------------------------------ Ichikumi: tiêu đề
-# Tiêu đề = `口コミ<số>（…）` (ngoặc full/half-width). Bên trong tách theo ・ , 、 /: mỗi mục có thể là
-#   tuổi (65歳 / 七十歳 / 70代) · giới tính (男性 女性 男女 夫婦 …) · nghề (mọi thứ còn lại, CÓ THỂ THIẾU).
-# Không còn bắt buộc đủ 3 mục → `口コミ3（71歳・女性）` và `口コミ13（79歳・元教師・夫婦）` đều nhận diện được.
 _HEADER_LOOSE = re.compile(r"^\s*[【\[]?\s*口コミ\s*([0-9０-９]+)?\s*[】\]]?\s*[（(](.*)[）)]\s*$")
 _LOOKS_LIKE_HEADER = re.compile(r"^\s*[【\[]?\s*口コミ\s*[0-9０-９]+")
 _FW = str.maketrans("０１２３４５６７８９", "0123456789")
 _AGE_TOKEN = re.compile(r"([0-9０-９〇零一二三四五六七八九十百]+)\s*(歳|才|代)")
 GENDER_TOKENS = {"男性": "male", "男": "male", "女性": "female", "女": "female",
                  "男女": "unknown", "夫婦": "unknown", "ご夫婦": "unknown", "夫妻": "unknown", "カップル": "unknown"}
-OUTRO_KEYWORDS = re.compile(r"チャンネル登録|高評価|ご視聴|最後までご覧|最後まで見|コメント欄|ご意見|次回の動画")
+OUTRO_KEYWORDS = re.compile(r"チャンネル登録|高評価|ご視聴|最後までご覧|最後まで見|コメント欄|ご意見|次回の動画|次の動画")
+_OUTRO_LEAD = re.compile(r"^(?:以上[、。]|まとめ)")
 
 
 def parse_header(text):
-    """
-    `口コミ3（76歳・無職・女性）` → {index, years, job, gender, gender_raw, raw}. Không phải tiêu đề → None.
-    gender: male | female | unknown (男女/夫婦/thiếu). years: None nếu thiếu tuổi.
-    """
     m = _HEADER_LOOSE.match(text or "")
     if not m:
         return None
@@ -90,7 +68,6 @@ def parse_header(text):
 
 
 def suspect_headers(texts):
-    """Dòng TRÔNG như tiêu đề (`口コミ<số>…`) nhưng không đọc được → để cảnh báo thay vì lặng lẽ bỏ sót."""
     return [i for i, t in enumerate(texts) if _LOOKS_LIKE_HEADER.match(t or "") and not parse_header(t)]
 
 
@@ -104,16 +81,11 @@ def detect_mode(texts):
 
 @dataclass
 class IchikumiConfig:
-    trailing_paragraphs_are_outro: bool = True   # đoạn (cách bởi dòng trống) sau thân testimonial CUỐI = outro
-    unknown_gender: str = "blank"                # giới tính 男女/夫婦/thiếu: "blank" (để trống) | "male" | "female"
+    trailing_paragraphs_are_outro: bool = True
+    unknown_gender: str = "blank"
 
 
 def segment_ichikumi(lines, cfg=None):
-    """
-    Gán (section, group, header) cho từng dòng.
-    intro → header → body… → (header → body)… → outro.
-    Testimonial cuối: thân = đoạn văn đầu tiên; các đoạn sau (cách bởi dòng trống) = outro.
-    """
     cfg = cfg or IchikumiConfig()
     seg, cur_hdr, group = [], None, 0
     for ln in lines:
@@ -126,26 +98,36 @@ def segment_ichikumi(lines, cfg=None):
             seg.append(["intro", 0, None])
         else:
             seg.append(["body", cur_hdr["group"], cur_hdr])
-    # outro: chỉ xét testimonial cuối cùng
     if group:
         last_idx = [i for i, s in enumerate(seg) if s[0] == "header"][-1]
+        paras, cur_start = [], None
         para = 0
-        for i in range(last_idx + 2, len(lines)):       # dòng ngay sau tiêu đề luôn thuộc thân (đoạn 0)
+        for i in range(last_idx + 2, len(lines)):
             if lines[i].blank_before:
+                if cur_start is not None:
+                    paras.append((cur_start, i))
                 para += 1
-            if para >= 1:
-                tail_text = " ".join(l.text for l in lines[i:])
-                if cfg.trailing_paragraphs_are_outro or OUTRO_KEYWORDS.search(tail_text):
-                    for j in range(i, len(lines)):
-                        seg[j] = ["outro", 0, None]
+                cur_start = i
+            elif para >= 1 and cur_start is None:
+                cur_start = i
+        if cur_start is not None:
+            paras.append((cur_start, len(lines)))
+        if paras:
+            outro_from = None
+            for s_i, e_i in paras:
+                p_txt = " ".join(l.text for l in lines[s_i:e_i]).strip()
+                if OUTRO_KEYWORDS.search(p_txt) or _OUTRO_LEAD.match(p_txt):
+                    outro_from = s_i
                     break
+            if outro_from is None and cfg.trailing_paragraphs_are_outro:
+                outro_from = paras[-1][0]
+            if outro_from is not None:
+                for j in range(outro_from, len(lines)):
+                    seg[j] = ["outro", 0, None]
     return [tuple(s) for s in seg]
 
 
-# ------------------------------------------------------------------ chọn VA theo giới tính + tuổi
 class VoicePicker:
-    """Chọn (VA, style) theo (giới, tuổi), xoay vòng để các testimonial liền nhau khác giọng."""
-
     def __init__(self, speakers, exclude_vas=()):
         self.usage, self.pool = {}, []
         exclude = {norm(v) for v in exclude_vas if v}
@@ -171,7 +153,6 @@ class VoicePicker:
         return 1 if any(abs(AGES.index(a) - ti) == 1 for a in ages) else 0
 
     def pick(self, gender, age, last_va=None):
-        """→ (va, style, exact_age: bool) hoặc None nếu không có ứng viên."""
         if gender not in ("male", "female") or age not in AGES:
             return None
         best_by_va = {}
@@ -194,7 +175,6 @@ class VoicePicker:
         return c["va"], c["style"], ranked[0][0][0] == -2
 
 
-# ------------------------------------------------------------------ các hàm gán
 def _apply_voice(line, ref, narrator, **extra):
     kw = dict(va=ref.va, style=ref.style, narrator=narrator, warn=False, **extra)
     if narrator:
@@ -204,7 +184,6 @@ def _apply_voice(line, ref, narrator, **extra):
 
 
 def assign_ichikumi(lines, speakers, narrator=None, cfg=None, analyzer_cfg=None):
-    """→ (lines_mới, report). Narrator đọc intro/header/outro; mỗi testimonial 1 VA theo giới + tuổi."""
     acfg = analyzer_cfg or AnalyzerConfig()
     cfg = cfg or IchikumiConfig()
     segs = segment_ichikumi(lines, cfg)
@@ -223,13 +202,12 @@ def assign_ichikumi(lines, speakers, narrator=None, cfg=None, analyzer_cfg=None)
                 out.append(base.with_(va="", style="", narrator=True, warn=True, note="Chưa có Narrator"))
                 report["blank"].append(i)
             continue
-        # --- thân testimonial: 1 VA cho cả nhóm ---
         if group not in voice_for_group:
             report["testimonials"] += 1
             age = age_to_cat(hdr["years"], acfg) if hdr["years"] else None
             gender = hdr["gender"]
             if gender == "unknown" and cfg.unknown_gender in ("male", "female"):
-                gender = cfg.unknown_gender                                   # theo tuỳ chọn của người dùng
+                gender = cfg.unknown_gender
             res = picker.pick(gender, age, last_va) if age else None
             voice_for_group[group] = (res, age, dict(hdr, gender=gender))
             if res:
@@ -245,7 +223,8 @@ def assign_ichikumi(lines, speakers, narrator=None, cfg=None, analyzer_cfg=None)
                     why = "không có VA phù hợp"
                 report["warnings"].append(f"口コミ{hdr['index'] or group}: {why} → để trống")
         res, age, hdr = voice_for_group[group]
-        note = f"口コミ{hdr['index'] or group} • {hdr['years']}歳 • {hdr['gender']} → {age}"
+        y_txt = f"{hdr['years']}歳" if hdr["years"] is not None else "年齢不明"
+        note = f"口コミ{hdr['index'] or group} • {y_txt} • {hdr['gender']} → {age or '?'}"
         if res:
             out.append(base.with_(va=res[0], style=res[1], narrator=False, preset="", warn=not res[2], note=note +
                                   ("" if res[2] else " (tuổi gần nhất)")))
@@ -285,7 +264,6 @@ def assign_mono(lines, speakers, analyzer, narrator=None):
 
 
 def assign_off(lines, narrator=None, fallback=None):
-    """Tắt tự động gán: Narrator nếu có; không thì giọng đang chọn trên UI (fallback: VoiceRef) ; không có → trống."""
     report = {"mode": MODE_OFF, "blank": []}
     ref, is_narr = (narrator, True) if narrator else (fallback, False)
     if not ref:
@@ -295,7 +273,6 @@ def assign_off(lines, narrator=None, fallback=None):
 
 
 def assign(lines, mode, speakers, analyzer, narrator=None, fallback=None, ichikumi_cfg=None):
-    """Điểm vào duy nhất. Trả (lines_mới, report). `mode` auto → tự nhận diện."""
     if mode == MODE_AUTO:
         mode = detect_mode([ln.text for ln in lines])
     if mode == MODE_OFF or not speakers:
@@ -308,5 +285,6 @@ def assign(lines, mode, speakers, analyzer, narrator=None, fallback=None, ichiku
         out, rep = assign_multi(lines, speakers, analyzer)
     rep["mode"] = mode
     return out, rep
+
 
 MODULE_VERSION = "2.0.2"

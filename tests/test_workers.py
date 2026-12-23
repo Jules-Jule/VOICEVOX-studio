@@ -132,7 +132,7 @@ class PlayerTests(unittest.TestCase):
             W.QTimer.singles.pop(0)()
 
     def test_session_drops_stale_and_stop_clears(self):
-        p = W.AudioPlayer()
+        p = W.QtAudioPlayer()
         s1 = p.start_session(); p.enqueue(b"A", s1); p.enqueue(b"B", s1)
         self.assertTrue(p.is_playing())
         s2 = p.start_session()                                  # bấm nghe thử lần 2 → ngắt ngay
@@ -146,7 +146,7 @@ class PlayerTests(unittest.TestCase):
         p.cleanup(); self.assertFalse(os.path.exists(p._dir))
 
     def test_chunks_play_in_order_via_temp_files_and_get_cleaned(self):
-        p = W.AudioPlayer(); s = p.start_session()
+        p = W.QtAudioPlayer(); s = p.start_session()
         p.enqueue(b"1", s); p.enqueue(b"2", s); p.enqueue(b"3", s)
         played = []
         for _ in range(3):
@@ -157,14 +157,14 @@ class PlayerTests(unittest.TestCase):
         p.cleanup()
 
     def test_player_error_does_not_stall(self):
-        p = W.AudioPlayer(); s = p.start_session(); p.enqueue(b"1", s); p.enqueue(b"2", s)
+        p = W.QtAudioPlayer(); s = p.start_session(); p.enqueue(b"1", s); p.enqueue(b"2", s)
         p._on_error("boom", "lỗi giả"); self._run_deferred()    # lỗi → nhảy sang đoạn kế
         self.assertTrue(p.is_playing())
         p._on_status(W.QMediaPlayer.MediaStatus.EndOfMedia); self._run_deferred()
         self.assertFalse(p.is_playing()); p.cleanup()
 
     def test_stale_deferred_advance_ignored_after_new_session(self):
-        p = W.AudioPlayer(); s = p.start_session(); p.enqueue(b"1", s)
+        p = W.QtAudioPlayer(); s = p.start_session(); p.enqueue(b"1", s)
         p._on_status(W.QMediaPlayer.MediaStatus.EndOfMedia)     # lệnh hoãn còn treo…
         s2 = p.start_session(); p.enqueue(b"X", s2)             # …rồi nghe thử mới chen vào
         self._run_deferred()

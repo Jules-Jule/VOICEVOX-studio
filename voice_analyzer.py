@@ -1,19 +1,6 @@
 # -*- coding: utf-8 -*-
 """
 voice_analyzer.py — Phân tích ngữ cảnh gán VA/Style (Pipeline scoring có trạng thái)
-
-Pipeline:
-0. Chuẩn hoá NFKC + tách nhãn nhân vật 【名前】/名前「…」 + tách thoại 「…」 khỏi lời dẫn.
-1. Header cảnh (vd "口コミ1（65歳・女性）") → giới/tuổi của người kể.
-2. Phân loại VĂN NÓI (kaiwa) / VĂN VIẾT (bunshou) → quyết định độ tin cậy tín hiệu.
-3. Đại từ nhân xưng (có ranh giới từ).
-4. Vĩ tố cuối câu (gobi) — chỉ tin mạnh khi là văn nói.
-5. Mức lịch sự / từ trang trọng.
-6. Cảm xúc (từ vựng + dấu câu + chỉ dẫn sân khấu) → mood.
-7. Chấm điểm TỪNG CẶP (VA, style) theo giới, tuổi, mood, "chất" riêng, tính nhất quán.
-
-API tương thích cũ:  suggest_va_style_dynamic(text, current_speakers) -> dict
-API khuyến nghị:     ContextAnalyzer().analyze_script(list_text, speakers) -> list[dict]
 """
 import re
 import unicodedata
@@ -25,29 +12,23 @@ from voice_knowledge import (
 )
 
 
-# =====================================================================
-# CẤU HÌNH
-# =====================================================================
 @dataclass
 class AnalyzerConfig:
-    default_gender: str = "female"      # giọng dẫn truyện mặc định
+    default_gender: str = "female"
     default_age: str = "adult"
-    young_max_age: int = 29             # <=29 tuổi → "teen"
+    young_max_age: int = 29
     child_max_age: int = 12
     old_min_age: int = 60
-    mood_threshold_kaiwa: float = 1.5   # ngưỡng đổi style theo cảm xúc (văn nói) - TĂNG để khắt khe hơn
-    mood_threshold_bunshou: float = 1.8  # văn viết: khắt khe hơn
-    distinct_dialogue_voice: bool = True  # thoại trong 「」 dùng VA khác với người dẫn
+    mood_threshold_kaiwa: float = 1.5
+    mood_threshold_bunshou: float = 1.8
+    distinct_dialogue_voice: bool = True
     enable_speaker_labels: bool = True
-    sticky_bonus: float = 15.0          # thưởng giữ nguyên VA trong cùng nhân vật/cảnh - GIẢM để xoay vòng
-    new_slot_usage_penalty: float = 10.0  # phạt VA đã dùng nhiều - TĂNG để xoay vòng
-    strict_mode: bool = False           # chỉ gán khi confidence cao
+    sticky_bonus: float = 15.0
+    new_slot_usage_penalty: float = 10.0
+    strict_mode: bool = False
     min_confidence: float = 0.65
 
 
-# =====================================================================
-# TIỆN ÍCH CHUẨN HOÁ
-# =====================================================================
 _KN = {
     "〇": 0, "零": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
     "六": 6, "七": 7, "八": 8, "九": 9
@@ -75,17 +56,12 @@ def kanji_to_int(s):
 
 
 def _n(text):
-    """Chuẩn hoá cho phân tích (KHÔNG dùng để đưa vào TTS)."""
     return unicodedata.normalize("NFKC", text or "").replace("\u3000", " ").strip()
 
 
-# =====================================================================
-# BẢNG TÍN HIỆU
-# =====================================================================
 _PART = r"(?=たち|[はがのもをにとでへやよねっゃら、,!?\s。.…~]|$)"
-_CL = r"(?:^|(?<=[、。「『\s!?]))"  # đầu mệnh đề (lookbehind cố định độ dài)
+_CL = r"(?:^|(?<=[、。「『\s!?]))"
 
-# (nhãn, regex, {gender:w}, {age:w}, flags)
 _PRONOUNS = [
     ("俺様",   r"俺様|おれさま|オレサマ", {"male": 1.6}, {"adult": .8, "teen": .4}, ()),
     ("俺",     r"(?<![a-zA-Z])(?:俺|おれ)(?=[\s、。!?はがのをにとでへやよねっゃら]|$)|オレ(?=[\s、。!?はがのをにとでへやよねっゃら]|$)",
@@ -105,7 +81,7 @@ _PRONOUNS = [
     ("あたい", r"(?:あたい|アタイ)(?=[\s、。!?はがのをにとでへやよねっゃら]|$)",
      {"female": .8}, {"teen": .8, "child": .3}, ()),
     ("わて",   r"わて(?=[\s、。!?はがのをにとでへやよねっゃら]|$)", {"female": .6}, {"adult": .4}, ()),
-    ("うち",   r"(?:^|(?<=[\s、。「『!?]))うち(?=[はがものを、]|$)",  # CHỈ match ở đầu câu hoặc sau khoảng trắng
+    ("うち",   r"(?:^|(?<=[\s、。「『!?]))うち(?=[はがものを、]|$)",
      {"female": .5}, {"teen": .6, "adult": .3}, ()),
     ("わたし", r"(?:わたし|私)(?=[\s、。!?はがのをにとでへやよねっゃら]|$)",
      {"female": .35}, {"adult": .3}, ()),
@@ -118,13 +94,10 @@ _PRONOUNS = [
 ]
 _PRONOUNS = [(a, re.compile(b), c, d, e) for a, b, c, d, e in _PRONOUNS]
 
-# Vĩ tố cuối câu — áp trên "tail" đã bỏ dấu câu cuối.
-# (nhãn, regex, gender, age, flags)
 _GOBI = [
     ("かしら",    r"かしら$", {"female": 1.5}, {"adult": .4}, ()),
     ("ですわ",    r"(?:です|ます)わ$", {"female": 1.5}, {"adult": .6}, ()),
     ("だわ/のよ", r"(?:だわ|のよ|のね|わよ|わね|ことよ)$", {"female": 1.2}, {"adult": .3, "teen": .3}, ()),
-    # LOẠI BỎ "わ" vì quá ngắn và dễ nhầm
     ("てよ",      r"てよ$", {"female": .3}, {"teen": .3}, ()),
     ("ぜ/ぞ",     r"(?:だぜ|だぞ|ぜよ|ぜ|ぞ|やがる)$", {"male": 1.1}, {"teen": .3, "adult": .4}, ()),
     ("っす",      r"(?:っす|ッス|っすよ)$", {"male": 1.0}, {"teen": .6}, ()),
@@ -144,7 +117,6 @@ _FORMAL = re.compile(r"でございます|ございます|くださいませ|い
 _POLITE_END = re.compile(r"(?:です|ます|ません|でした|ました|でしょう|ですか|ますか)$")
 _CASUAL = re.compile(r"めっちゃ|マジ|まじで|やばい|ヤバ|ウケる|ガチ|うざい|キモ")
 
-# Phân loại văn nói / văn viết
 _K_TAIL = re.compile(r"(?:よね|よ|ね|な|さ|わ|ぞ|ぜ|かな|かしら|じゃん|っけ|の|ん|でしょ|だろ|ってば|もん|っす|ッス|じゃ)$")
 _K_INTERJ = re.compile(r"^(?:え[っー]|あ[っー]|あの|ねえ|ねぇ|ちょっと|うん|ああ|おい|よし|ほら|さあ|まあ|もう|へえ|ふん|くっ|ちぇ|やった|わあ|きゃ|うわ)")
 _K_CONTR = re.compile(r"ちゃう|ちゃった|じゃない|じゃん|てる|でる|んだ|んじゃ|っしょ|やん|なきゃ|ちゃ")
@@ -152,7 +124,6 @@ _B_FORMAL = re.compile(r"である|であった|であり|において|に対し
 _B_PAST = re.compile(r"(?:ました|でした)(?:。|が、|ので|から|けれど)")
 _KANJI = re.compile(r"[\u4e00-\u9fff]")
 
-# Cảm xúc
 _MOOD_LEX = {
     "anger":   r"怒|ふざけ|許さ|許せ|ざけんな|くそ|クソ|ちくしょう|畜生|馬鹿|バカ|うるさい|黙れ|死ね|腹立|ムカ|むかつ|憤|激怒",
     "sad":     r"悲し|哀し|泣|涙|つらい|辛い|寂し|淋し|虚し|空しい|痛感|後悔|孤独|絶望|死別|惨め|情けな|苦し|切な|申し訳",
@@ -166,7 +137,7 @@ _MOOD_LEX = {
 }
 _MOOD_LEX = {k: re.compile(v) for k, v in _MOOD_LEX.items()}
 
-_STAGE = re.compile(r"\(([^()]{1,12})\)")  # chỉ dẫn sân khấu sau NFKC: (囁き) (笑)
+_STAGE = re.compile(r"\(([^()]{1,12})\)")
 _STAGE_MOOD = [
     (r"囁|ささや|小声|ひそひそ", "whisper", 2.5),
     (r"笑", "joy", 1.5),
@@ -178,18 +149,17 @@ _STAGE_MOOD = [
     (r"ため息|溜息", "tired", 0.8),
 ]
 
-# Header cảnh / nhãn nhân vật / tuổi tự xưng
-_BR = re.compile(r"[([【]([^)）】]{2,40})[)）】]")
+_BR = re.compile(r"[\(\[【]([^\)\]）】]{2,40})[\)\]）】]")
 _AGE_U = re.compile(r"([0-9〇零一二三四五六七八九十百]{1,4})\s*(歳|才|代)")
 _GEN_U = re.compile(r"男性|女性|男の子|女の子|男子|女子|おじいさん|おばあさん|少年|少女|男|女")
 _SELF_AGE = re.compile(r"(?:^|[、。\s])(?:(?:私|僕|俺|わたし)は)?([0-9〇零一二三四五六七八九十百]{1,4})(?:歳|才)(?:になる|になり|です|だ|の|で)")
 
 _LBL = [
     re.compile(r"^【([^】]{1,10})】\s*(.*)$"),
-    re.compile(r"^([^\s、。!?「」『』()[]【】:：]{1,8})[:：]\s*([「『].*)$"),
-    re.compile(r"^([^\s、。!?「」『』()[]【】:：]{1,8})([「『].*[」』])$"),
+    re.compile(r"^([^\s、。!?「」『』()\[\]【】:：]{1,8})[:：]\s*([「『].*)$"),
+    re.compile(r"^([^\s、。!?「」『』()\[\]【】:：]{1,8})([「『].*[」』])$"),
 ]
-_LBL_BAD_END = "はがをにでとものへやてらば"  # FIX: "要" → "を"
+_LBL_BAD_END = "はがをにでとものへやてらば"
 _QUOTE_SPAN = re.compile(r"[「『].*?[」』]")
 _PURE_QUOTE = re.compile(r"^[「『](.*)[」』]$")
 
@@ -219,9 +189,6 @@ class Evidence:
             self.why.append(why)
 
 
-# =====================================================================
-# PHÂN TÍCH CẤP DÒNG
-# =====================================================================
 def age_to_cat(years, cfg):
     if years <= cfg.child_max_age:
         return "child"
@@ -233,7 +200,6 @@ def age_to_cat(years, cfg):
 
 
 def age_evidence(years, cfg, weight):
-    """Tuổi số → phân bố 4 nhóm; gần ranh giới thì chia bớt sang nhóm kế bên."""
     cat = age_to_cat(years, cfg)
     ev = {cat: weight}
     bounds = [
@@ -248,7 +214,6 @@ def age_evidence(years, cfg, weight):
 
 
 def parse_header(t, cfg):
-    """Nhận diện dòng tiêu đề cảnh kiểu '口コミ1（65歳・元介護福祉士・女性）'. Không phải header → None."""
     if len(t) > 80:
         return None
     for m in _BR.finditer(t):
@@ -269,7 +234,6 @@ def parse_header(t, cfg):
 
 
 def detect_register(core, is_quote):
-    """Trả về ('kaiwa'|'bunshou', điểm_chênh). Dựa trên nhiều tín hiệu."""
     k = b = 0.0
     L = len(core)
     if is_quote:
@@ -310,7 +274,6 @@ def detect_register(core, is_quote):
 
 
 def detect_mood(raw_norm, core, reg, cfg):
-    """Trả về (mood|None, strength). Dấu '...' đơn thuần KHÔNG còn bị coi là thì thầm."""
     m = Counter()
     f = 1.0 if reg == "kaiwa" else .6
     for sm in _STAGE.finditer(raw_norm):
@@ -318,7 +281,7 @@ def detect_mood(raw_norm, core, reg, cfg):
             if re.search(pat, sm.group(1)):
                 m[mood] += w
     for mood, rx in _MOOD_LEX.items():
-        n = len(rx.findall(core))  # FIX: "c ore" → "core"
+        n = len(rx.findall(core))
         if n:
             m[mood] += .6 * min(n, 3) * f
     ex = min(3, core.count("!"))
@@ -338,24 +301,19 @@ def detect_mood(raw_norm, core, reg, cfg):
     return (mood, s) if s >= thr else (None, s)
 
 
-# =====================================================================
-# BỘ PHÂN TÍCH CÓ TRẠNG THÁI
-# =====================================================================
 class ContextAnalyzer:
     def __init__(self, cfg=None):
         self.cfg = cfg or AnalyzerConfig()
         self.reset()
 
     def reset(self):
-        """Gọi khi nạp file/kịch bản mới."""
         self.scene = Scene()
         self._scene_seq = 0
-        self._slots = {}                 # slot_key -> tên VA đã gán
-        self._usage = Counter()          # tên VA -> số slot đã dùng
-        self._chars = {}                 # nhãn nhân vật -> (Counter giới, Counter tuổi)
+        self._slots = {}
+        self._usage = Counter()
+        self._chars = {}
         self._cands, self._cands_key = [], None
 
-    # ---------------- ứng viên (VA, style) ----------------
     def _candidates(self, speakers):
         key = (id(speakers), len(speakers))
         if key == self._cands_key:
@@ -383,7 +341,6 @@ class ContextAnalyzer:
         self._cands, self._cands_key = out, key
         return out
 
-    # ---------------- tách nhãn / thoại ----------------
     def _split(self, t):
         label = ""
         if self.cfg.enable_speaker_labels:
@@ -403,7 +360,6 @@ class ContextAnalyzer:
         core = _QUOTE_SPAN.sub(" ", t) if _QUOTE_SPAN.search(t) else t
         return label, t, core, False
 
-    # ---------------- phân tích 1 dòng ----------------
     def analyze(self, text, speakers):
         cfg = self.cfg
         raw = _n(text)
@@ -412,7 +368,6 @@ class ContextAnalyzer:
         label, t, core, is_quote = self._split(raw)
         ev = Evidence()
 
-        # (1) Header cảnh
         hd = parse_header(raw, cfg)
         if hd:
             self._scene_seq += 1
@@ -430,23 +385,19 @@ class ContextAnalyzer:
         elif sc.age_cat:
             ev.add(None, {sc.age_cat: 1.0}, pf)
 
-        # (2) Nhân vật có nhãn: nhớ giới/tuổi qua các dòng
         if label and label in self._chars:
             cg, ca = self._chars[label]
             ev.add(dict(cg), dict(ca), 1.0, f"char:{label}")
 
-        # (3) Văn nói / văn viết
         reg, _ = detect_register(core, is_quote)
         rf = 1.0 if reg == "kaiwa" else .2
 
-        own = Evidence()  # bằng chứng riêng của dòng (để nhớ nhân vật)
+        own = Evidence()
 
-        # (4) Đại từ
         for lbl, rx, g, a, fl in _PRONOUNS:
             if rx.search(core):
                 own.add(g, a, 1.0, f"pron:{lbl}", fl)
 
-        # (5) Vĩ tố cuối câu
         tail_src = _STAGE.sub("", core)
         tail = re.sub(r"[\s!?.~…・。、「」『』()\[\]♪♡♥☆★w笑ー-]+$", "", tail_src)[-10:]
         for lbl, rx, g, a, fl in _GOBI:
@@ -454,7 +405,6 @@ class ContextAnalyzer:
                 flags = fl if (reg == "kaiwa" or "samurai" in fl) else ()
                 own.add(g, a, rf, f"gobi:{lbl}({reg[0]})", flags)
 
-        # (6) Lịch sự / trang trọng
         if _FORMAL.search(core):
             own.add({"female": .15}, {"adult": .5, "old": .3}, 1.0, "formal", ("formal",))
         elif _POLITE_END.search(tail):
@@ -462,7 +412,6 @@ class ContextAnalyzer:
         if _CASUAL.search(core):
             own.add(None, {"teen": .5}, 1.0, "casual")
 
-        # (7) Tuổi tự xưng / gợi ý hôn nhân, nghề (chỉ ở lời dẫn)
         if not is_quote:
             sm = _SELF_AGE.search(core[:40])
             if sm:
@@ -478,7 +427,6 @@ class ContextAnalyzer:
             if "主婦" in core:
                 own.add({"female": 1.0}, {"adult": .3}, 1.0, "hint:主婦")
 
-        # Gộp
         for k, v in own.gender.items():
             ev.gender[k] += v
         for k, v in own.age.items():
@@ -493,14 +441,19 @@ class ContextAnalyzer:
             for k, v in own.age.items():
                 ca[k] += v * .7
 
-        # (8) Mặc định (prior rất nhẹ - GIẢM từ 0.6 → 0.2 để tránh bias)
+        # Chụp bằng chứng thật TRƯỚC khi cộng prior mặc định (để strict_mode/low_confidence phản ánh đúng)
+        raw_gm, raw_gf = ev.gender["male"], ev.gender["female"]
+        raw_a_tot = sum(ev.age[a] for a in AGES)
+        raw_pm = (raw_gm + .2) / (raw_gm + raw_gf + .4)
+        raw_a_max = max(((ev.age[a] + .05) / (raw_a_tot + .2)) for a in AGES)
+
+        # (8) Mặc định (prior nhẹ cho scoring)
         ev.gender[cfg.default_gender] += .2
         ev.age[cfg.default_age] += .2
 
         # (9) Cảm xúc
         mood, mstrength = detect_mood(raw, core, reg, cfg)
 
-        # ---- phân phối giới / tuổi ----
         gm, gf = ev.gender["male"], ev.gender["female"]
         pm = gm / (gm + gf) if (gm + gf) > 0 else .5
         gP = {"male": pm, "female": 1 - pm}
@@ -508,7 +461,6 @@ class ContextAnalyzer:
         tot = sum(ev.age[a] for a in AGES) + .2
         aP = {a: (ev.age[a] + .05) / tot for a in AGES}
 
-        # Làm mượt: tuổi lân cận có thể thay thế một phần
         aS = {}
         for i, a in enumerate(AGES):
             nb = (aP[AGES[i - 1]] if i > 0 else 0) + (aP[AGES[i + 1]] if i < 3 else 0)
@@ -517,7 +469,6 @@ class ContextAnalyzer:
         g_t = "male" if pm >= .5 else "female"
         a_t = max(AGES, key=lambda a: aP[a])
 
-        # ---- slot (nhất quán VA) ----
         if label:
             slot = ("char", label)
         else:
@@ -572,10 +523,9 @@ class ContextAnalyzer:
             self._usage[best["name"]] += 1
 
         margin = (best_s - scored[1][0]) if len(scored) > 1 else best_s
-        evidence_strength = abs(pm - .5) * 2 + max(aP.values())
+        evidence_strength = abs(raw_pm - .5) * 2 + raw_a_max
         low_conf = (evidence_strength < 1.0) or margin < 3
 
-        # STRICT MODE: nếu confidence quá thấp → trả về None
         if cfg.strict_mode and low_conf:
             return None
 
@@ -595,18 +545,6 @@ class ContextAnalyzer:
         }
 
     def analyze_script(self, texts, speakers, progress=None):
-        """
-        Phân tích tuần tự cả kịch bản (CÓ TRẠNG THÁI - nhớ cảnh/nhân vật).
-        Phải gọi thay vì analyze() từng dòng để có kết quả tốt nhất.
-
-        Args:
-            texts: list các chuỗi text theo thứ tự dòng
-            speakers: list speaker từ VOICEVOX
-            progress: optional callback(current_idx, total) để cập nhật UI
-
-        Returns:
-            list[dict] kết quả phân tích cùng thứ tự với texts
-        """
         self.reset()
         out = []
         total = len(texts)
@@ -622,5 +560,4 @@ class ContextAnalyzer:
 
 
 def suggest_va_style_dynamic(text, current_speakers):
-    """Giữ tương thích hàm cũ (KHÔNG nhớ cảnh/nhân vật). Dùng analyze_script() để có kết quả tốt nhất."""
     return ContextAnalyzer().analyze(text, current_speakers)

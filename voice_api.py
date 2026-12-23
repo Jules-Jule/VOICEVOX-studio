@@ -1,72 +1,99 @@
 # -*- coding: utf-8 -*-
 """
-voice_api.py — VOICEVOX API wrapper (đã bỏ filter_speakers hỏng: engine không có trường speaker_gender;
-dùng NameResolver.filter_speakers trong voice_cache.py).
+voice_api.py — Giao tiếp HTTP với VOICEVOX Engine (local).
 """
+import urllib.parse
 import requests
+
 
 class VoiceVoxError(Exception):
     pass
 
+
 class VoiceVoxConnectionError(VoiceVoxError):
     pass
 
+
+def _is_local_url(url):
+    try:
+        return (urllib.parse.urlparse(url).hostname or "") in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
 class VoiceVoxAPI:
-    def __init__(self, host="http://127.0.0.1:50021"):
-        self.host = host.rstrip("/")
-        self.speakers = []
-        self._s = requests.Session()
+    def __init__(self, base_url="http://127.0.0.1:50021"):
+        self.base_url = base_url.rstrip("/")
+        self._session = requests.Session()
+        if _is_local_url(self.base_url):
+            self._session.trust_env = False
+
+    def close(self):
+        try:
+            self._session.close()
+        except Exception:
+            pass
+
+    def _get(self, path, timeout=10, **kw):
+        try:
+            r = self._session.get(f"{self.base_url}{path}", timeout=timeout, **kw)
+            r.raise_for_status()
+            return r
+        except requests.exceptions.RequestException as e:
+            raise VoiceVoxConnectionError(f"Không kết nối được VOICEVOX Engine ({self.base_url}): {e}") from e
 
     def is_alive(self, timeout=2.0):
         try:
-            return self._s.get(f"{self.host}/version", timeout=timeout).ok
-        except requests.RequestException:
+            return self._session.get(f"{self.base_url}/version", timeout=timeout).status_code == 200
+        except requests.exceptions.RequestException:
             return False
 
     def get_version(self):
         try:
-            return str(self._s.get(f"{self.host}/version", timeout=3).json())
+            return self._get("/version", timeout=5).json()
         except Exception:
-            return ""
+            return "unknown"
 
-    def _req(self, method, path, timeout, **kw):
+    def get_speakers(self):
         try:
-            r = self._s.request(method, f"{self.host}{path}", timeout=timeout, **kw)
-            r.raise_for_status()
-            return r
-        except (requests.ConnectionError, requests.Timeout) as e:
-            raise VoiceVoxConnectionError(f"Mất kết nối VOICEVOX ({path}): {e}") from e
-        except requests.HTTPError as e:
-            body = e.response.text[:200] if e.response is not None else ""
-            raise VoiceVoxError(f"VOICEVOX trả lỗi {path}: {e} {body}") from e
+            return self._get("/speakers", timeout=15).json()
+        except VoiceVoxConnectionError:
+            raise
+        except Exception as e:
+            raise VoiceVoxError(f"Lỗi đọc danh sách speakers: {e}") from e
 
-    def get_speakers(self, talk_only=True):
-        data = self._req("GET", "/speakers", 8).json()
-        if talk_only:
-            clean = []
-            for sp in data:
-                sts = [st for st in sp.get("styles", []) if st.get("type", "talk") == "talk"]
-                if sts:
-                    sp = dict(sp, styles=sts)
-                    clean.append(sp)
-            data = clean
-        self.speakers = data
-        return data
+    def synthesize(self, text, va_id, style_id, speed=1.0, pitch=0.0, intonation=1.0, volume=1.0,
+                   pre_silence=None, post_silence=None):
+        """Tổng hợp 1 đoạn văn thành bytes WAV. (`va_id` giữ lại để tương thích chữ ký cũ)."""
+        try:
+            q = self._session.post(f"{self.base_url}/audio_query",
+                                   params={"text": text, "speaker": style_id}, timeout=30)
+            q.raise_for_status()
+            aq = q.json()
+        except requests.exceptions.ConnectionError as e:
+            raise VoiceVoxConnectionError(f"Mất kết nối VOICEVOX khi tạo audio_query: {e}") from e
+        except requests.exceptions.Timeout as e:
+            raise VoiceVoxConnectionError(f"VOICEVOX phản hồi quá lâu (audio_query): {e}") from e
+        except requests.exceptions.RequestException as e:
+            raise VoiceVoxError(f"Lỗi audio_query (style_id={style_id}): {e}") from e
 
-    def get_styles_for_speaker(self, speaker):
-        return speaker.get("styles", [])
-
-    def synthesize(self, text, va_id, style_id, speed=1.0, pitch=0.0, intonation=1.0,
-                   volume=1.0, pre_silence=None, post_silence=None):
-        if not text or not text.strip():
-            raise ValueError("Văn bản rỗng")
-        q = self._req("POST", "/audio_query", 15, params={"text": text, "speaker": style_id}).json()
-        q["speedScale"] = float(speed)
-        q["pitchScale"] = float(pitch)
-        q["intonationScale"] = float(intonation)
-        q["volumeScale"] = float(volume)
+        aq["speedScale"] = speed
+        aq["pitchScale"] = pitch
+        aq["intonationScale"] = intonation
+        aq["volumeScale"] = volume
         if pre_silence is not None:
-            q["prePhonemeLength"] = max(0.0, float(pre_silence))
+            aq["prePhonemeLength"] = float(pre_silence)
         if post_silence is not None:
-            q["postPhonemeLength"] = max(0.0, float(post_silence))
-        return self._req("POST", "/synthesis", 90, params={"speaker": style_id}, json=q).content
+            aq["postPhonemeLength"] = float(post_silence)
+
+        try:
+            s = self._session.post(f"{self.base_url}/synthesis",
+                                   params={"speaker": style_id}, json=aq, timeout=90)
+            s.raise_for_status()
+            return s.content
+        except requests.exceptions.ConnectionError as e:
+            raise VoiceVoxConnectionError(f"Mất kết nối VOICEVOX khi synthesis: {e}") from e
+        except requests.exceptions.Timeout as e:
+            raise VoiceVoxConnectionError(f"VOICEVOX phản hồi quá lâu (synthesis): {e}") from e
+        except requests.exceptions.RequestException as e:
+            raise VoiceVoxError(f"Lỗi synthesis (style_id={style_id}): {e}") from e

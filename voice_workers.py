@@ -1,17 +1,6 @@
 # -*- coding: utf-8 -*-
 """
 voice_workers.py — Thread nền + trình phát (bản v2)
-
-Thay đổi chính so với bản cũ
-  * NGHE THỬ PHÁT DẦN: đoạn văn dài được tách thành đoạn nhỏ; đoạn ĐẦU tổng hợp xong là phát ngay,
-    các đoạn sau tổng hợp song song lúc đang phát → bớt chờ.
-  * NGẮT NGAY: AudioPlayer.start_session() dừng âm đang phát + xoá hàng đợi; PreviewThread.cancel() dừng việc đang
-    tổng hợp. Mã phiên (session) làm các kết quả đến muộn của lần nghe trước bị BỎ, không phát chồng.
-  * Cache âm thanh LRU (theo text + style + thông số): nghe lại / xuất lại dòng không đổi là tức thì.
-  * Xuất: ghi streaming ra .part rồi đổi tên; "Trễ giữa câu" và "Lặng đầu/cuối file" áp dụng ĐÚNG ở cả
-    nghe thử lẫn xuất (dùng cùng 1 hàm); khoảng lặng tự nhiên của engine (pre/post phoneme) được hạ thấp để
-    "Trễ" chính xác. Thiếu lameenc → KHÔNG mất công: vẫn giữ file WAV và báo rõ.
-  * EngineStartThread: chờ VOICEVOX Engine sẵn sàng mà không chặn giao diện.
 """
 import hashlib
 import io
@@ -34,7 +23,7 @@ from voice_text import chunk_for_tts
 try:
     from mp3_encoder import wav_to_mp3
     HAS_MP3 = True
-except ImportError:                      # lameenc chưa cài → vẫn chạy, chỉ không xuất MP3
+except ImportError:
     wav_to_mp3 = None
     HAS_MP3 = False
 
@@ -45,7 +34,6 @@ class _Cancelled(Exception):
     pass
 
 
-# ----------------------------------------------------------------------------- WAV tiện ích
 def silence_frames(seconds, fmt):
     nch, sw, fr = fmt
     return b"\x00" * (int(max(0.0, seconds) * fr) * sw * nch)
@@ -65,7 +53,6 @@ def make_wav(fmt, frames):
     return buf.getvalue()
 
 
-# ----------------------------------------------------------------------------- Cache âm thanh
 class AudioCache:
     """LRU theo dung lượng (mặc định 96 MB), an toàn đa luồng."""
 
@@ -102,7 +89,6 @@ class AudioCache:
 
 
 def synth_chunk(api, text, row, cache=None, retries=3, cancelled=lambda: False):
-    """Tổng hợp 1 đoạn (có cache + retry khi mất kết nối). row: dict thông số hiệu lực của dòng."""
     p = (row.get("speed", 1.0), row.get("pitch", 0.0), row.get("intonation", 1.0), row.get("volume", 1.0))
     pre, post = row.get("pre_silence"), row.get("post_silence")
     k = AudioCache.key(text, row["style_id"], *p, pre, post) if cache else None
@@ -125,8 +111,6 @@ def synth_chunk(api, text, row, cache=None, retries=3, cancelled=lambda: False):
 
 
 class _ControlledThread(QThread):
-    """Gốc chung: pause / resume / cancel an toàn (cancel đánh thức cả khi đang pause)."""
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self._run_evt = threading.Event()
@@ -152,20 +136,14 @@ class _ControlledThread(QThread):
             raise _Cancelled()
 
 
-# ----------------------------------------------------------------------------- Xuất audio
 class ExportThread(_ControlledThread):
     progress = Signal(int)
     line_failed = Signal(int, str)
-    done = Signal(str, str)                      # (đường dẫn file chính | '', thông báo)
+    done = Signal(str, str)
 
     def __init__(self, api, lines, outdir, out_name, meta_lines=None, meta_fmt="json", meta_writer=None,
                  lead_silence=0.0, tail_silence=0.0, output_format="wav", mp3_bitrate=192, cache=None,
                  max_chunk_chars=200, parent=None):
-        """
-        lines: list dict {text, style_id, speed, pitch, intonation, volume, delay, pre_silence, post_silence}
-        lead/tail_silence: lặng ở ĐẦU/CUỐI file kết quả; dòng có `delay` = khoảng lặng SAU dòng đó.
-        output_format: "wav" | "mp3" | "both".
-        """
         super().__init__(parent)
         self.api, self.lines, self.outdir, self.out_name = api, lines, outdir, out_name
         self.meta_lines, self.meta_fmt, self.meta_writer = meta_lines or [], meta_fmt, meta_writer
@@ -260,7 +238,6 @@ class ExportThread(_ControlledThread):
         self.line_failed.emit(idx + 1, why)
 
     def _finalize(self, part, wav_path):
-        """Đổi .part thành WAV và/hoặc MP3. Không bao giờ để mất kết quả khi thiếu lameenc."""
         want_mp3 = self.output_format in ("mp3", "both")
         if not want_mp3:
             os.replace(part, wav_path)
@@ -275,7 +252,7 @@ class ExportThread(_ControlledThread):
             with open(tmp, "wb") as f:
                 f.write(mp3)
             os.replace(tmp, mp3_path)
-        except Exception as e:                       # giữ WAV để không mất công
+        except Exception as e:
             os.replace(part, wav_path)
             return wav_path, f"⚠ Không tạo được MP3 ({e}) — đã giữ bản WAV."
         if self.output_format == "both":
@@ -294,12 +271,10 @@ class ExportThread(_ControlledThread):
             return f"\n(Không ghi được meta: {e})"
 
 
-# ----------------------------------------------------------------------------- Nghe thử phát dần
 class PreviewThread(_ControlledThread):
-    """Tổng hợp tuần tự từng đoạn nhỏ và PHÁT NGAY qua tín hiệu chunk_ready (không đợi cả đoạn văn)."""
-    chunk_ready = Signal(bytes, int)             # (wav, session)
+    chunk_ready = Signal(bytes, int)
     status = Signal(str, int)
-    done = Signal(str, int)                      # (thông báo, session)
+    done = Signal(str, int)
 
     def __init__(self, api, rows, session, gap=0.3, cache=None, first_chunk=45, chunk=90, parent=None):
         super().__init__(parent)
@@ -337,7 +312,6 @@ class PreviewThread(_ControlledThread):
             self.done.emit(f"Lỗi nghe thử: {e}", self.session)
 
 
-# ----------------------------------------------------------------------------- Tải speaker / chạy engine
 class SpeakerLoaderThread(QThread):
     loaded = Signal(list, str)
 
@@ -361,7 +335,6 @@ class SpeakerLoaderThread(QThread):
 
 
 class EngineStartThread(QThread):
-    """Khởi động (nếu cần) và chờ VOICEVOX Engine sẵn sàng — không chặn UI."""
     status = Signal(str)
     ready = Signal(bool, str)
 
@@ -374,7 +347,7 @@ class EngineStartThread(QThread):
 
     def run(self):
         try:
-            self.launcher.start()                                   # đã chạy sẵn → bỏ qua
+            self.launcher.start()
             ok, msg = self.launcher.wait_ready(self.timeout, on_status=self.status.emit,
                                                cancelled=lambda: self._cancel)
             self.ready.emit(ok, msg)
@@ -385,18 +358,7 @@ class EngineStartThread(QThread):
             self.ready.emit(False, f"Không chạy được engine: {e}")
 
 
-# ----------------------------------------------------------------------------- Trình phát
 class QtAudioPlayer(QObject):
-    """
-    [Dự phòng cho hệ điều hành KHÔNG phải Windows] Phát WAV theo HÀNG ĐỢI bằng 1 QMediaPlayer duy nhất. start_session() = ngắt ngay + bỏ hàng đợi.
-
-    Thiết kế an toàn (sửa lỗi treo sau khi nghe thử):
-      * Nguồn phát là FILE WAV TẠM (setSource) thay cho nguồn QIODevice (QBuffer) — backend đa phương tiện đọc
-        QIODevice từ luồng riêng, đóng/xoá buffer lúc đang đọc là nguồn treo kinh điển.
-      * Chuyển sang đoạn kế KHÔNG làm trực tiếp trong handler mediaStatusChanged (đổi nguồn ngay trong callback của
-        chính player có thể gây kẹt) mà hoãn bằng QTimer.singleShot(0) và kèm mã phiên để bỏ lệnh cũ.
-      * Lỗi phát (errorOccurred) → ghi log và nhảy sang đoạn kế, không bao giờ đứng chờ mãi.
-    """
     idle = Signal()
 
     def __init__(self, parent=None):
@@ -411,7 +373,6 @@ class QtAudioPlayer(QObject):
         self._n, self._files = 0, []
 
     def start_session(self, volume=1.0):
-        """Dừng mọi thứ đang phát, trả về mã phiên mới."""
         self.stop()
         self._session += 1
         self._out.setVolume(max(0.0, min(1.0, volume)))
@@ -423,7 +384,7 @@ class QtAudioPlayer(QObject):
 
     def enqueue(self, wav, session):
         if session != self._session or not wav:
-            return                                  # kết quả muộn của lần nghe trước → bỏ
+            return
         self._queue.append(wav)
         if not self._playing:
             self._play_next()
@@ -457,7 +418,7 @@ class QtAudioPlayer(QObject):
     def _on_status(self, status):
         MS = QMediaPlayer.MediaStatus
         if self._playing and status in (MS.EndOfMedia, MS.InvalidMedia):
-            QTimer.singleShot(0, lambda s=self._session: self._advance(s))     # hoãn, không đổi nguồn trong callback
+            QTimer.singleShot(0, lambda s=self._session: self._advance(s))
 
     def _on_error(self, *args):
         log.warning("Lỗi phát âm thanh: %s", args[1:] or args)
@@ -471,7 +432,7 @@ class QtAudioPlayer(QObject):
                     os.remove(p)
                     self._files.remove(p)
                 except OSError:
-                    pass                            # file còn bị giữ → thử lại ở lần sau
+                    pass
 
     def is_playing(self):
         return self._playing
@@ -480,29 +441,18 @@ class QtAudioPlayer(QObject):
         self._queue.clear()
         self._playing = False
         self._player.stop()
-        self._player.setSource(QUrl())              # nhả file đang giữ
+        self._player.setSource(QUrl())
         self._purge(None)
 
     def cleanup(self):
-        """Gọi khi thoát app: dừng và xoá thư mục tạm."""
         self.stop()
         shutil.rmtree(self._dir, ignore_errors=True)
 
 
-# ----------------------------------------------------------------------------- Trình phát trên Windows
 class WinAudioPlayer:
-    """
-    Phát WAV bằng `winsound` (thư viện chuẩn, KHÔNG dùng Qt Multimedia) trong MỘT THREAD PHÁT RIÊNG.
+    """Phát WAV bằng winsound trong thread riêng; kiểm tra session trước khi phát & gộp khoảng lặng WAV."""
 
-    Vì sao: Qt Multimedia (backend FFmpeg/WASAPI) có nhiều lỗi treo giao diện quanh lúc phát xong / đổi nguồn. Ở đây
-    giao diện KHÔNG bao giờ chạm vào âm thanh: thread phát tự lấy từng đoạn từ hàng đợi, ghi file tạm rồi
-    `PlaySound(file, SND_FILENAME)` (chặn trong thread đó tới khi hết). Ngắt ngay bằng `PlaySound(None, SND_PURGE)`.
-    Mọi hàm công khai an toàn khi gọi từ bất kỳ luồng nào (không phải QObject ⇒ tín hiệu nối vào `enqueue` chạy thẳng
-    ở luồng worker, không phải xếp hàng qua vòng lặp sự kiện giao diện).
-    stop() luôn tăng mã phiên ⇒ đoạn đến muộn của lần nghe đã bị ngắt/huỷ sẽ bị bỏ.
-    """
-
-    def __init__(self, parent=None, winsound_mod=None):          # `parent` chỉ để tương thích chữ ký với QtAudioPlayer
+    def __init__(self, parent=None, winsound_mod=None):
         if winsound_mod is None:
             import winsound as winsound_mod
         self._ws = winsound_mod
@@ -535,12 +485,33 @@ class WinAudioPlayer:
 
     def stop(self):
         with self._cv:
-            self._session += 1                      # vô hiệu hoá mọi đoạn đang chờ / đến muộn
+            self._session += 1
             self._q.clear()
         try:
             self._ws.PlaySound(None, self._ws.SND_PURGE)
         except Exception:
             log.exception("PlaySound(PURGE) lỗi")
+
+    def _coalesce_silence(self, sess, wav):
+        """Gộp các đoạn WAV chỉ toàn im lặng đang chờ ngay sau vào cuối đoạn hiện tại để tránh tiếng tách."""
+        try:
+            fmt, frames = read_wav(wav)
+        except Exception:
+            return wav
+        merged = False
+        with self._cv:
+            while self._q and self._q[0][0] == sess:
+                try:
+                    fmt2, frames2 = read_wav(self._q[0][1])
+                except Exception:
+                    break
+                if fmt2 == fmt and frames2 == b"\x00" * len(frames2):
+                    self._q.popleft()
+                    frames += frames2
+                    merged = True
+                else:
+                    break
+        return make_wav(fmt, frames) if merged else wav
 
     def _loop(self):
         while True:
@@ -553,13 +524,17 @@ class WinAudioPlayer:
                 if sess != self._session:
                     continue
                 self._busy = True
+            wav = self._coalesce_silence(sess, wav)
             path = os.path.join(self._dir, f"c{self._n}.wav")
             self._n += 1
             try:
                 with open(path, "wb") as f:
                     f.write(wav)
+                with self._cv:
+                    if sess != self._session or not self._alive:
+                        continue
                 log.info("phát đoạn %s (%d byte)", os.path.basename(path), len(wav))
-                self._ws.PlaySound(path, self._ws.SND_FILENAME)          # chặn tới khi phát xong hoặc bị PURGE
+                self._ws.PlaySound(path, self._ws.SND_FILENAME)
             except Exception:
                 log.exception("Lỗi phát âm thanh")
             finally:

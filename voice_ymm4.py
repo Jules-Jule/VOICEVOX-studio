@@ -1,17 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-voice_ymm4.py — Xuất kịch bản theo chuẩn YMM4 (Yukkuri Movie Maker 4) mà KHÔNG cần tạo audio.
-
-Định dạng theo tài liệu hướng dẫn (mục 15):
-  TXT : キャラクター名「セリフ」        — `「` `」` trong lời thoại phải escape thành `\\「` `\\」`
-  CSV : キャラクター名,セリフ            — UTF-8, KHÔNG có dòng tiêu đề, ô có xuống dòng/dấu phẩy được bọc "..."
-  TSV : キャラクター名<TAB>セリフ
-  Dòng bắt đầu bằng `#` là chú thích (YMM4 bỏ qua).
-Tên nhân vật phải KHỚP 100% với tên đã tạo trong YMM4 (Character Edit) → có bảng ánh xạ (VA, style) → tên nhân vật,
-lưu trong ymm4_characters.json để dùng lại.
-
-Giới hạn (do định dạng YMM4): chỉ có "tên nhân vật + lời thoại" → thông số riêng từng dòng (cao độ/âm lượng…) KHÔNG
-được mang sang; hãy chỉnh bên YMM4 hoặc tạo 1 nhân vật riêng cho mỗi giọng/style cần.
+voice_ymm4.py — Xuất kịch bản YMM4 + Credit VOICEVOX (thuần Python).
 """
 import csv
 import io
@@ -25,13 +14,14 @@ from voice_text import split_for_subtitle
 
 @dataclass
 class Ymm4Options:
-    fmt: str = "csv"                       # txt | csv | tsv
-    encoding: str = "utf-8-sig"            # utf-8-sig (có BOM, giống "CSV UTF-8" của Excel) | utf-8
-    split_sentences: bool = True           # mỗi câu 1 dòng → phụ đề ngắn, dễ đọc
-    max_chars: int = 0                     # >0: cắt câu dài hơn n ký tự tại 、
-    section_comments: bool = True          # chèn `# 口コミ3 …` trước mỗi nhóm
-    narrator_name: str = ""                # tên nhân vật YMM4 cho Narrator ("" = dùng tên VA)
-    name_map: dict = field(default_factory=dict)   # "VA|style" → tên nhân vật YMM4
+    fmt: str = "csv"
+    encoding: str = "utf-8-sig"
+    split_sentences: bool = True
+    max_chars: int = 0
+    section_comments: bool = True
+    narrator_name: str = ""
+    name_map: dict = field(default_factory=dict)
+    wrap_mode: str = "sentence"
 
 
 def map_key(va, style):
@@ -39,14 +29,23 @@ def map_key(va, style):
 
 
 def default_character_name(va, style):
-    """Style 'ノーマル/ふつう' → tên VA; style khác → `VA（style）` để phân biệt (người dùng chỉnh được)."""
     if any(norm(x) in norm(style) for x in NORMAL_STYLES):
         return va
     return f"{va}（{style}）"
 
 
+def unique_voices(lines):
+    seen, out = set(), []
+    for ln in lines:
+        if ln.has_voice():
+            k = (ln.va, ln.style)
+            if k not in seen:
+                seen.add(k)
+                out.append(k)
+    return out
+
+
 def build_name_map(lines, opts):
-    """Danh sách (key, tên mặc định/đã lưu) cho mọi cặp VA/style có trong kịch bản, theo thứ tự xuất hiện."""
     out = {}
     for ln in lines:
         if ln.has_voice() and not (opts.narrator_name and ln.narrator):
@@ -64,9 +63,8 @@ def _comment(s):
 
 
 def build_rows(lines, opts):
-    """→ (rows, report). rows: list[('comment', str) | ('line', name, text)]."""
     names = build_name_map(lines, opts)
-    rows, report, last_group = [], {"missing": [], "characters": {}, "lines": 0}, None
+    rows, report = [], {"missing": [], "characters": {}, "lines": 0}
     for i, ln in enumerate(lines):
         text = ln.text.strip()
         if not text:
@@ -78,7 +76,7 @@ def build_rows(lines, opts):
         report["characters"].setdefault(name, (ln.va, ln.style))
         if opts.section_comments and ln.section == "header":
             rows.append(("comment", text))
-        parts = split_for_subtitle(text, opts.max_chars) if opts.split_sentences else [text]
+        parts = split_for_subtitle(text, opts.max_chars, opts.wrap_mode) if opts.split_sentences else [text]
         for p in parts:
             rows.append(("line", name, p))
             report["lines"] += 1
@@ -103,7 +101,6 @@ def render(rows, opts):
 
 
 def export_ymm4(lines, path, opts):
-    """Ghi file kịch bản YMM4. Trả về report {lines, characters, missing}. Ghi nguyên tử."""
     rows, report = build_rows(lines, opts)
     data = render(rows, opts)
     tmp = path + ".tmp"
@@ -114,11 +111,29 @@ def export_ymm4(lines, path, opts):
 
 
 def character_checklist(report):
-    """Danh sách nhân vật cần tạo sẵn trong YMM4 (Character Edit) trước khi nhập kịch bản."""
     rows = ["Nhân vật cần có trong YMM4 (File → Character Edit), tên phải khớp 100%:", ""]
     for name, (va, style) in report["characters"].items():
         rows.append(f"  {name}    ← VOICEVOX: {va} / style: {style}")
     return "\n".join(rows) + "\n"
+
+
+def render_credits(lines):
+    """Sinh danh sách credit chuẩn VOICEVOX:<Tên nhân vật> theo thứ tự xuất hiện (loại trùng)."""
+    seen, out = set(), []
+    for ln in lines:
+        if ln.text.strip() and ln.va and ln.va not in seen:
+            seen.add(ln.va)
+            out.append(f"VOICEVOX:{ln.va}")
+    return "\n".join(out) + ("\n" if out else "")
+
+
+def export_credits(lines, path):
+    data = render_credits(lines)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.write(data)
+    os.replace(tmp, path)
+    return len(data.splitlines())
 
 
 def load_name_map(path):
@@ -135,5 +150,6 @@ def save_name_map(path, mapping):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(mapping, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
+
 
 MODULE_VERSION = "2.0.2"

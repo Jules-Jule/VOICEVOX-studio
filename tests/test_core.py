@@ -345,7 +345,7 @@ class PresetTests(unittest.TestCase):
 
     def test_corrupt_file(self):
         with tempfile.TemporaryDirectory() as d:
-            p = os.path.join(d, "p.json"); open(p, "w").write("{hỏng")
+            p = os.path.join(d, "p.json"); open(p, "w", encoding="utf-8").write("{hỏng")
             self.assertEqual(PresetStore(p).items, []); self.assertTrue(os.path.exists(p + ".corrupt"))
 
 

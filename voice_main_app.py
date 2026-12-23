@@ -1,13 +1,6 @@
 # -*- coding: utf-8 -*-
 """
 voice_main_app.py — VoiceVOX Studio Editor Pro (v2)
-
-Kiến trúc: QTableWidget chỉ là VIEW; dữ liệu nằm ở ScriptModel (voice_model.py) → Undo/Redo đầy đủ,
-thông số theo dòng đi theo uid (không lệch khi chèn/xoá/di chuyển), nghe thử và xuất dùng CÙNG 1 hàm dựng tham số.
-
-Tính năng mới: tự chạy VOICEVOX Engine · Phiên mới/xoá kịch bản · xuất YMM4 (CSV/TXT/TSV) · chế độ gán
-(tự nhận diện / độc thoại / nhiều người nói / Ichikumi / tắt) · Narrator (preset có tên chứa narrator/MC) · Đổi VA narrator ·
-nghe thử phát dần + ngắt ngay · cache âm thanh · log + bắt lỗi toàn cục.
 """
 import csv
 import json
@@ -42,7 +35,7 @@ from voice_ymm4 import character_checklist, export_ymm4, load_name_map, save_nam
 
 try:
     from auto_save import AutoSaveManager
-except ImportError:                                    # thiếu auto_save.py → chạy không auto-save
+except ImportError:
     class AutoSaveManager:
         def __init__(self, *a, **k): self.max_files = 2
         def save_session(self, data): return None
@@ -89,13 +82,13 @@ class VoiceTTSApp(QWidget):
         self.presets = PresetStore(os.path.join(app_dir(), "presets.json"))
         self.audio_cache = AudioCache()
         self.player = AudioPlayer(self)
-        self.auto_save = AutoSaveManager()
+        self.auto_save = AutoSaveManager(app_dir())
         self.speakers = []
         self._file_path = ""
         self._pending_assign = False
-        self._loading = False            # đang nạp slider từ dòng chọn (không ghi ngược vào model)
+        self._loading = False
         self._refreshing = False
-        self._threads = []               # giữ tham chiếu thread đang chạy tới khi kết thúc
+        self._threads = []
         self.ethread = self.pthread = None
         self._last_report = None
 
@@ -106,7 +99,7 @@ class VoiceTTSApp(QWidget):
         self._autosave_timer = QTimer(self)
         self._autosave_timer.timeout.connect(self._do_autosave)
         self._autosave_timer.start(60000)
-        try:                                            # watchdog: ghi stack mọi luồng vào logs/hang.log nếu UI đứng > 8 s
+        try:
             self._heartbeat = enable_hang_watchdog()
             self._hb_timer = QTimer(self)
             self._hb_timer.timeout.connect(self._heartbeat)
@@ -115,9 +108,6 @@ class VoiceTTSApp(QWidget):
             log.exception("Không bật được watchdog")
         QTimer.singleShot(0, self._startup)
 
-    # =====================================================================================
-    # KHỞI TẠO GIAO DIỆN
-    # =====================================================================================
     def init_ui(self):
         root = QVBoxLayout()
         self._root = root
@@ -241,7 +231,6 @@ class VoiceTTSApp(QWidget):
         root.addWidget(self.progress); root.addWidget(self.status_label)
         self.setLayout(root)
 
-        # --- kết nối ---
         self.btn_open.clicked.connect(self.choose_file)
         self.btn_new.clicked.connect(self.new_session)
         self.btn_engine.clicked.connect(lambda: self.start_engine_async(force=True))
@@ -283,7 +272,7 @@ class VoiceTTSApp(QWidget):
             a.setShortcuts(shortcuts)
         elif shortcut:
             a.setShortcut(shortcut)
-        if table_ctx:                                   # phím chỉ có tác dụng khi bảng đang được focus
+        if table_ctx:
             a.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             self.table.addAction(a)
         return a
@@ -340,9 +329,6 @@ class VoiceTTSApp(QWidget):
         self._update_actions()
         self._refresh_recent_menu()
 
-    # =====================================================================================
-    # KHỞI ĐỘNG / ENGINE / SPEAKER
-    # =====================================================================================
     def _startup(self):
         self.start_engine_async()
         QTimer.singleShot(500, self._check_autosave_on_startup)
@@ -383,13 +369,11 @@ class VoiceTTSApp(QWidget):
             self.load_speakers_to_ui()
 
     def _keep(self, th):
-        """Giữ tham chiếu thread tới khi xong (tránh 'QThread: Destroyed while thread is still running')."""
         self._threads.append(th)
-        th.finished.connect(self._reap_threads)        # slot của QWidget → chạy ở luồng giao diện (lambda sẽ chạy ở luồng worker!)
+        th.finished.connect(self._reap_threads)
         return th
 
     def _reap_threads(self):
-        """Bỏ tham chiếu các thread ĐÃ DỪNG HẲN (không bao giờ huỷ QThread đang chạy)."""
         self._threads = [t for t in self._threads if t.isRunning()]
 
     def load_speakers_to_ui(self):
@@ -457,9 +441,6 @@ class VoiceTTSApp(QWidget):
             dlg.apply()
             self.status_label.setText("Đã lưu cài đặt (một số thay đổi có hiệu lực ở lần chạy sau).")
 
-    # =====================================================================================
-    # VIEW: vẽ bảng từ model
-    # =====================================================================================
     def _sel_rows(self):
         return sorted({i.row() for i in self.table.selectedIndexes()})
 
@@ -489,6 +470,14 @@ class VoiceTTSApp(QWidget):
         if tip:
             it.setToolTip(tip)
         return it
+
+    def _set_custom_cell(self, i, ln):
+        cust = self._item("")
+        if ln.settings or ln.preset:
+            cust.setText("🎨" if ln.preset else "⚙️")
+            cust.setToolTip("\n".join([f"Preset: {ln.preset}"] * bool(ln.preset) + [f"{k}: {v}" for k, v in ln.settings.items()]))
+            cust.setForeground(QColor(33, 100, 200))
+        self.table.setItem(i, COL_CUSTOM, cust)
 
     def _fill_row(self, i, ln):
         t = self.table
@@ -521,22 +510,21 @@ class VoiceTTSApp(QWidget):
         elif ln.section == "body":
             role = f"👤 #{ln.group}"
         t.setItem(i, COL_ROLE, self._item(role))
-        cust = self._item("")
-        if ln.settings or ln.preset:
-            cust.setText("🎨" if ln.preset else "⚙️")
-            cust.setToolTip("\n".join([f"Preset: {ln.preset}"] * bool(ln.preset) + [f"{k}: {v}" for k, v in ln.settings.items()]))
-            cust.setForeground(QColor(33, 100, 200))
-        t.setItem(i, COL_CUSTOM, cust)
+        self._set_custom_cell(i, ln)
 
     def refresh_table(self, select_uids=None):
         uids = select_uids if select_uids is not None else self.model.uids(self._sel_rows())
         self._refreshing = True
         self.table.blockSignals(True)
-        self.table.setRowCount(len(self.model))
-        for i, ln in enumerate(self.model.lines):
-            self._fill_row(i, ln)
-        self.table.blockSignals(False)
-        self._refreshing = False
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(self.model))
+            for i, ln in enumerate(self.model.lines):
+                self._fill_row(i, ln)
+        finally:
+            self.table.setUpdatesEnabled(True)
+            self.table.blockSignals(False)
+            self._refreshing = False
         rows = [self.model.index_of(u) for u in uids]
         self._select_rows([r for r in rows if r >= 0])
         self._update_actions()
@@ -547,6 +535,16 @@ class VoiceTTSApp(QWidget):
         for i in rows:
             if 0 <= i < len(self.model):
                 self._fill_row(i, self.model.lines[i])
+        self._refreshing = False
+        self._update_actions()
+        self._update_summary()
+
+    def refresh_custom(self, rows):
+        """Chỉ vẽ lại cột ⚙️ khi kéo slider thông số để tránh khựng bảng."""
+        self._refreshing = True
+        for i in rows:
+            if 0 <= i < len(self.model):
+                self._set_custom_cell(i, self.model.lines[i])
         self._refreshing = False
         self._update_actions()
         self._update_summary()
@@ -566,9 +564,6 @@ class VoiceTTSApp(QWidget):
         self.act_undo.setText("&Undo" + (f": {um.undo_label()}" if um.can_undo() else ""))
         self.act_redo.setText("&Redo" + (f": {um.redo_label()}" if um.can_redo() else ""))
 
-    # =====================================================================================
-    # CHỌN DÒNG ↔ SLIDER (thông số theo dòng)
-    # =====================================================================================
     def _on_selection_changed(self):
         if not self._refreshing:
             self._sync_params()
@@ -593,7 +588,7 @@ class VoiceTTSApp(QWidget):
             return
         rows = self._sel_rows()
         if rows and self.model.set_settings(rows, coalesce=("p", key, tuple(self.model.uids(rows))), **{key: value}):
-            self.refresh_rows(rows)
+            self.refresh_custom(rows)
 
     def _on_line_delay(self, v):
         if self._loading:
@@ -606,12 +601,12 @@ class VoiceTTSApp(QWidget):
         else:
             changed = self.model.set_settings(rows, coalesce=("p", "delay", tuple(self.model.uids(rows))), delay=v)
         if changed:
-            self.refresh_rows(rows)
+            self.refresh_custom(rows)
 
     def _reset_param(self, key):
         rows = self._sel_rows()
         if rows and self.model.unset_settings(rows, key):
-            self.refresh_rows(rows)
+            self.refresh_custom(rows)
         self._sync_params()
 
     def _on_global_changed(self, *_):
@@ -628,9 +623,6 @@ class VoiceTTSApp(QWidget):
             self.refresh_table()
             self._sync_params()
 
-    # =====================================================================================
-    # MỞ KỊCH BẢN / PHIÊN MỚI / GÁN VA
-    # =====================================================================================
     def _confirm_discard(self):
         if self.model.dirty and len(self.model):
             r = QMessageBox.question(self, "Phiên hiện tại có thay đổi chưa lưu",
@@ -680,6 +672,8 @@ class VoiceTTSApp(QWidget):
 
     def _assign_loaded(self):
         self._pending_assign = False
+        if self.model.dirty:
+            return
         new = self._run_assign(list(self.model.lines))
         self.model.load(new)
         self.refresh_table([])
@@ -737,9 +731,6 @@ class VoiceTTSApp(QWidget):
             QMessageBox.information(self, "Lưu ý khi gán VA", "\n".join(warns[:10]) + ("\n…" if len(warns) > 10 else ""))
         return new
 
-    # =====================================================================================
-    # NARRATOR
-    # =====================================================================================
     def _narrator_ref(self):
         name = self.cb_narrator.currentData()
         return self.presets.to_ref(name) if name else None
@@ -837,9 +828,6 @@ class VoiceTTSApp(QWidget):
         self.refresh_table()
         self.status_label.setText(f"Đã đổi {n} dòng narrator sang preset '{name}'.")
 
-    # =====================================================================================
-    # CHỈNH SỬA (mọi thao tác đi qua model → Undo/Redo)
-    # =====================================================================================
     def _on_double_click(self, item):
         r, c = item.row(), item.column()
         if c in (COL_VA, COL_STYLE):
@@ -885,9 +873,11 @@ class VoiceTTSApp(QWidget):
             if r >= len(self.model):
                 continue
             old = self.model.lines[r].text
-            text, ok = QInputDialog.getText(self, "Sửa nội dung", f"Dòng {r + 1}:", text=old)
-            if ok and text != old:
-                self.model.replace_text(r, text)
+            text, ok = QInputDialog.getMultiLineText(self, "Sửa nội dung", f"Dòng {r + 1}:", old)
+            if ok:
+                cleaned = text.replace("\r\n", "\n").strip()
+                if cleaned != old:
+                    self.model.replace_text(r, cleaned)
         self.refresh_table()
 
     def delete_rows(self, rows):
@@ -933,9 +923,6 @@ class VoiceTTSApp(QWidget):
         m.addAction("Xoá tuỳ chỉnh thông số", lambda: self.clear_settings(rows))
         m.exec(self.table.viewport().mapToGlobal(pos))
 
-    # =====================================================================================
-    # PRESET
-    # =====================================================================================
     def _current_params(self):
         return {k: sld.value() / scale for k, (sld, _l, scale, _f) in self.params.items()}
 
@@ -944,15 +931,21 @@ class VoiceTTSApp(QWidget):
         if not p or not self.resolver.speakers:
             return
         sp = self.resolver.find_speaker(p.get("va", "")) if p.get("va") else self.resolver.find_speaker(p.get("va_disp", ""))
-        if sp:
+        if not sp:
+            return
+        i = self.cb_voice.findText(self.resolver.va_display(sp))
+        if i < 0:
+            for flt in (self.gender_filter, self.age_filter, self.style_filter):
+                flt.blockSignals(True); flt.setCurrentIndex(0); flt.blockSignals(False)
+            self.fill_va_list()
             i = self.cb_voice.findText(self.resolver.va_display(sp))
-            if i >= 0:
-                self.cb_voice.setCurrentIndex(i)
-                sid = self.resolver.find_style_id(sp, p.get("style", "")) or self.resolver.find_style_id(sp, p.get("style_disp", ""))
-                if sid is not None:
-                    j = next((k for k in range(self.cb_style.count()) if self.cb_style.itemData(k) == sid), -1)
-                    if j >= 0:
-                        self.cb_style.setCurrentIndex(j)
+        if i >= 0:
+            self.cb_voice.setCurrentIndex(i)
+            sid = self.resolver.find_style_id(sp, p.get("style", "")) or self.resolver.find_style_id(sp, p.get("style_disp", ""))
+            if sid is not None:
+                j = next((k for k in range(self.cb_style.count()) if self.cb_style.itemData(k) == sid), -1)
+                if j >= 0:
+                    self.cb_style.setCurrentIndex(j)
 
     def save_preset(self):
         ref = self._current_voice_ref()
@@ -983,11 +976,7 @@ class VoiceTTSApp(QWidget):
             self.refresh_table()
             self._sync_params()
 
-    # =====================================================================================
-    # NGHE THỬ (phát dần + ngắt ngay) VÀ XUẤT (cùng 1 hàm dựng tham số)
-    # =====================================================================================
     def _build_rows(self, rows):
-        """→ (list dict cho worker, list chỉ số dòng không hợp lệ). DÙNG CHUNG cho nghe thử & xuất."""
         edge = float(self.settings["engine_edge_silence"])
         out, bad = [], []
         for i in rows:
@@ -1014,7 +1003,7 @@ class VoiceTTSApp(QWidget):
             self._select_rows(bad)
             self.status_label.setText(f"⚠️ Dòng {bad[0] + 1}: chưa gán VA/Style hợp lệ.")
             return
-        self.stop_preview()                                    # ngắt NGAY âm đang phát + huỷ việc đang tổng hợp
+        self.stop_preview()
         sess = self.player.start_session()
         th = PreviewThread(self.api, data, sess, gap=self.sp_delay.value(), cache=self.audio_cache)
         th.chunk_ready.connect(self.player.enqueue)
@@ -1039,7 +1028,6 @@ class VoiceTTSApp(QWidget):
         self.player.stop()
 
     def _ensure_assigned(self):
-        """Dòng chưa gán: đề nghị dùng Narrator; không có thì dừng & chọn các dòng đó. True = có thể xuất."""
         miss = self.model.unassigned()
         if not miss:
             return True
@@ -1118,9 +1106,6 @@ class VoiceTTSApp(QWidget):
             getattr(th, what)()
             self.status_label.setText(msg)
 
-    # =====================================================================================
-    # XUẤT YMM4
-    # =====================================================================================
     def on_export_ymm4(self):
         if not len(self.model):
             self.status_label.setText("Chưa có dữ liệu!")
@@ -1148,7 +1133,8 @@ class VoiceTTSApp(QWidget):
                     f.write(character_checklist(rep))
                 note = f"\nDanh sách nhân vật cần tạo: {cl}"
             for k, v in (("ymm4_format", opts.fmt), ("ymm4_encoding", opts.encoding),
-                         ("ymm4_max_chars", opts.max_chars), ("ymm4_section_comments", opts.section_comments)):
+                         ("ymm4_max_chars", opts.max_chars), ("ymm4_section_comments", opts.section_comments),
+                         ("ymm4_split_sentences", opts.split_sentences), ("ymm4_narrator_name", opts.narrator_name)):
                 self.settings[k] = v
             self.settings.save()
         except Exception as e:
@@ -1160,9 +1146,6 @@ class VoiceTTSApp(QWidget):
                                 f"Đã ghi {rep['lines']} dòng thoại, {len(rep['characters'])} nhân vật.\n{path}{note}\n\n"
                                 "Trong YMM4: Công cụ → 台本編集/台本読み込み → chọn file → 「タイムラインに追加」.")
 
-    # =====================================================================================
-    # AUTO-SAVE (chỉ để phục hồi sự cố / lưu có chủ đích)
-    # =====================================================================================
     def _do_autosave(self):
         if not self.model.dirty or not len(self.model):
             return None
@@ -1203,7 +1186,7 @@ class VoiceTTSApp(QWidget):
             for d in rows:
                 if "uid" in d:
                     lines.append(LineData.from_dict(d))
-                elif "c1" in d:                              # định dạng auto-save cũ: chỉ khôi phục nội dung
+                elif "c1" in d:
                     lines.append(LineData.from_dict({"text": d.get("c1", "")}))
             self.model.load(lines)
             self.model.dirty = True
@@ -1239,7 +1222,6 @@ class VoiceTTSApp(QWidget):
             self._refresh_recent_menu()
 
     def show_diagnostics(self):
-        """Ghi logs/diagnostic.txt và hiện ra — gửi file này khi báo lỗi (cho biết đúng file/phiên bản nào đang chạy)."""
         text = build_report(APP_VERSION, self.model.lines, self._last_report, self.cb_mode.currentData() or "")
         path = os.path.join(app_dir(), "logs", "diagnostic.txt")
         try:
@@ -1254,9 +1236,6 @@ class VoiceTTSApp(QWidget):
         box.setDetailedText(text)
         box.exec()
 
-    # =====================================================================================
-    # ĐÓNG APP
-    # =====================================================================================
     def closeEvent(self, event):
         if self.model.dirty and len(self.model):
             r = QMessageBox.question(self, "Thoát", "Có thay đổi chưa lưu.\nLưu phiên (để phục hồi lần sau) rồi thoát?",
@@ -1269,7 +1248,7 @@ class VoiceTTSApp(QWidget):
             else:
                 self.auto_save.clear_all()
         else:
-            self.auto_save.clear_all()                      # thoát sạch → không còn gì để phục hồi
+            self.auto_save.clear_all()
         self.stop_preview()
         disable_hang_watchdog()
         for th in list(self._threads):
@@ -1278,12 +1257,14 @@ class VoiceTTSApp(QWidget):
         for th in list(self._threads):
             th.wait(3000)
         self.player.cleanup()
+        if hasattr(self.api, "close"):
+            self.api.close()
         try:
             self.settings.save()
         except OSError:
             pass
         if self.launcher is not None and self.settings["stop_engine_on_exit"]:
-            self.launcher.stop()                            # chỉ tắt engine do app bật
+            self.launcher.stop()
         event.accept()
 
 
@@ -1298,7 +1279,7 @@ def main():
     if settings["auto_start_engine"] and not is_alive(settings["engine_host"]):
         exe = settings["engine_path"] or find_engine_exe(app_dir())
         if exe:
-            try:                                            # chạy engine TRƯỚC khi dựng cửa sổ
+            try:
                 launcher = EngineLauncher(exe, settings["engine_host"], bool(settings["engine_use_gpu"]))
                 launcher.start()
             except Exception:
